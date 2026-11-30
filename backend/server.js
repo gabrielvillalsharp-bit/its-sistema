@@ -4824,18 +4824,18 @@ app.put('/api/notas/:alumno_id/:asig_id', auth(['director','docente']), (req, re
     const extra = ',tp_total=?,puntaje_total=?,nota_final=?,estado=?,parcial_efectivo=?,final_efectivo=?';
     db.prepare(`UPDATE notas SET ${campos_q}${extra} WHERE alumno_id=? AND asignacion_id=?`).run(...vals, nota.tp_total, nota.puntaje, nota.nota, nota.estado, nota.parcial_ef, nota.final_ef, req.params.alumno_id, req.params.asig_id);
     audit(req.user.id,'UPDATE_NOTA','notas',`${req.params.alumno_id}_${req.params.asig_id}`,{antes,campos:req.body});
-    // Detección en tiempo real de posible pérdida de datos: si algún campo tenía valor y ahora
-    // se guarda vacío, dejar un registro aparte en Auditoría para poder encontrarlo al toque en
-    // vez de tener que reconstruirlo del historial completo como pasó con Villar/Natalia (costó
-    // 66 notas perdidas y 2 meses sin que nadie se enterara). Además: aviso no-banner para el
-    // director (queda en Avisos, no interrumpe Inicio) y WhatsApp al profesor Gabriel Sharp,
-    // pedido explícito del director para no depender de que alguien revise auditoría a mano.
+    // Detección en tiempo real de posible pérdida de nota. REGLA DEL DIRECTOR (30/11/2026): solo cuenta cuando una
+    // nota que tenía puntaje (mayor que 0) se guarda en 0. Dejar el campo vacío (corregir, mover la nota de columna)
+    // ya NO alerta: antes mandaba un aviso y un WhatsApp por CADA campo vaciado (hasta 98 en un solo día, casi todos
+    // falsas alarmas). El cambio completo igual queda en la Auditoría (UPDATE_NOTA, con "antes" y lo guardado), así que
+    // siempre se puede revisar. Cuando salta: registro aparte en Auditoría (POSIBLE_PERDIDA_NOTA), aviso no-banner para
+    // el director (queda en Avisos, no interrumpe Inicio) y WhatsApp al profesor Gabriel Sharp, pedido explícito del
+    // director para no depender de que alguien revise la auditoría a mano.
+    const aNumero = v => (v === '' || v === null || v === undefined) ? NaN : Number(v);
     const perdidos = campos.filter(c => {
-      if (!(c in req.body)) return false; // campo ni siquiera formaba parte de este guardado (ej. "ausente" o "parcial" para un docente) -- no es perdida
-      const teniaAntes = antes[c] !== undefined && antes[c] !== null && antes[c] !== '';
-      const vNuevo = req.body[c];
-      const quedaVacio = vNuevo === '' || vNuevo === undefined || vNuevo === null;
-      return teniaAntes && quedaVacio;
+      if (c === 'ausente') return false; // marca de asistencia al examen, no es una nota
+      if (!(c in req.body)) return false; // campo ni siquiera formaba parte de este guardado (ej. "parcial" para un docente) -- no es perdida
+      return aNumero(antes[c]) > 0 && aNumero(req.body[c]) === 0;
     });
     if (perdidos.length) {
       audit(req.user.id,'POSIBLE_PERDIDA_NOTA','notas',`${req.params.alumno_id}_${req.params.asig_id}`,
@@ -4843,7 +4843,7 @@ app.put('/api/notas/:alumno_id/:asig_id', auth(['director','docente']), (req, re
       try {
         const al = db.prepare('SELECT nombre,apellido FROM alumnos WHERE id=?').get(req.params.alumno_id);
         const asigInfo = db.prepare('SELECT m.nombre as materia FROM asignaciones a JOIN materias m ON a.materia_id=m.id WHERE a.id=?').get(req.params.asig_id);
-        const detalle = perdidos.map(c => `${c}: tenía ${antes[c]}, quedó vacío`).join('; ');
+        const detalle = perdidos.map(c => `${c}: tenía ${antes[c]}, quedó en 0`).join('; ');
         const alumnoTxt = al ? `${al.apellido}, ${al.nombre}` : req.params.alumno_id;
         const materiaTxt = asigInfo?.materia || req.params.asig_id;
         const director = db.prepare("SELECT id FROM usuarios WHERE rol='director' AND activo=1 LIMIT 1").get();
