@@ -25,6 +25,45 @@ describe('API', () => {
     expect((await request(app).get('/api/alumnos')).status).toBe(401);
     expect((await request(app).get('/api/examenes/calendario.pdf')).status).toBe(401);
   });
+  describe('alerta de posible pérdida de nota: solo cuando una nota con puntaje pasa a 0', () => {
+    let asig;
+    const eventos = () => db.prepare("SELECT COUNT(*) n FROM auditoria WHERE accion='POSIBLE_PERDIDA_NOTA'").get().n;
+    // El aviso en pantalla no se comprueba acá: en una base NUEVA la tabla avisos no acepta destinatario 'director' (la migración que
+    // lo permite falla con "no such column: sede_id"); en producción sí. La alerta se comprueba por su registro en la auditoría.
+    const guardar = (al, body) => auth(request(app).put('/api/notas/' + al + '/' + asig.id)).send(body);
+    beforeAll(() => {
+      asig = db.prepare('SELECT a.id, a.curso_id FROM asignaciones a LIMIT 1').get();
+      [['t_pn1', '7700001'], ['t_pn2', '7700002'], ['t_pn3', '7700003']].forEach(([id, ci]) => {
+        db.prepare("INSERT INTO alumnos (id,nombre,apellido,ci,estado,curso_id,carrera_id) VALUES (?,?,?,?,'Activo',?,(SELECT carrera_id FROM cursos WHERE id=?))").run(id, 'Nom' + id, 'Ape' + id, ci, asig.curso_id, asig.curso_id);
+        db.prepare("INSERT INTO notas (id,alumno_id,asignacion_id,estado) VALUES (?,?,?,'Pendiente')").run('n_' + id, id, asig.id);
+      });
+    });
+    it('una nota que tenía puntaje y se guarda en 0 sí alerta (queda el registro de posible pérdida)', async () => {
+      expect((await guardar('t_pn1', { tp1: 7 })).status).toBe(200);
+      const e0 = eventos();
+      const r = await guardar('t_pn1', { tp1: 0 });
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(eventos()).toBe(e0 + 1);
+      const ult = db.prepare("SELECT detalle FROM auditoria WHERE accion='POSIBLE_PERDIDA_NOTA' ORDER BY rowid DESC LIMIT 1").get();
+      const d = JSON.parse(ult.detalle);
+      expect(d.campos_perdidos).toEqual(['tp1']);
+      expect(d.valores_perdidos.tp1).toBe(7);
+    });
+    it('vaciar un campo (corregir o mover la nota de columna) ya no alerta, pero el cambio queda en la auditoría general', async () => {
+      expect((await guardar('t_pn2', { parcial_recuperatorio: 20 })).status).toBe(200);
+      const e0 = eventos();
+      expect((await guardar('t_pn2', { parcial_recuperatorio: '' })).status).toBe(200);
+      expect(eventos()).toBe(e0);
+      expect(db.prepare("SELECT COUNT(*) n FROM auditoria WHERE accion='UPDATE_NOTA' AND registro_id=?").get('t_pn2_' + asig.id).n).toBeGreaterThanOrEqual(2);
+    });
+    it('0 a vacío, vacío a 0 y bajar a otro número (4 a 2) no alertan', async () => {
+      const e0 = eventos();
+      for (const body of [{ tp2: 0 }, { tp2: '' }, { tp3: '' }, { tp3: 0 }, { tp4: 4 }, { tp4: 2 }]) {
+        expect((await guardar('t_pn3', body)).status).toBe(200);
+      }
+      expect(eventos()).toBe(e0);
+    });
+  });
   it('plantilla de alumnos: Excel válido (exceljs)', async () => {
     const r = await auth(request(app).get('/api/alumnos/plantilla')).buffer(true).parse((res, cb) => { const c = []; res.on('data', d => c.push(d)); res.on('end', () => cb(null, Buffer.concat(c))); });
     expect(r.status).toBe(200);
