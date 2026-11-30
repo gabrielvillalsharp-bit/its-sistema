@@ -16,7 +16,16 @@ cd backend && npm run dev   # nodemon server.js
 node par.js
 ```
 
-There is no test suite and no linter configured.
+Tests (vitest + supertest, see `tests/LEEME.md`):
+
+```bash
+npm test                    # dates, API, inactive-student notice, Excel/PDF exports
+npm run test:notas          # node:test regression for lost grades (backend/mergeCamposNota.test.js)
+```
+
+The tests boot the server with `ITS_TEST=1` (no port, no cron jobs, temporary DB, no WhatsApp/AI/backups). A fresh DB does not have every production column, so `tests/api.test.js` adds the ones it needs. No linter is configured.
+
+**Railway runs Node 18.** An ESM-only dependency works locally but crashes the server on Railway (`ERR_REQUIRE_ESM`) — that is why `pdfkit` is pinned to 0.15.2 and `backend/pdf.js` loads it lazily. Before adding a library, check that it has a CommonJS entry and works on Node 18.
 
 ## Architecture
 
@@ -33,12 +42,21 @@ This is an academic management system ("ITS — Instituto Técnico Superior") fo
 ### File map
 | File | Purpose |
 |---|---|
-| `backend/server.js` | ~6800-line Express monolith — all API routes, middleware, cron jobs, migrations |
+| `backend/server.js` | ~14,600-line Express monolith — all API routes, middleware, cron jobs, migrations |
 | `backend/db.js` | SQLite schema (`crearTablas`), scoring logic (`calcularPuntaje`), exports `{ db, init, calcularPuntaje, DB_PATH }` |
 | `backend/whatsapp.js` | Baileys (legacy, not used in production — Evolution API replaced it) |
 | `backend/cloud-backup.js` | Pushes the DB to a private GitHub repo on startup |
+| `backend/excel.js` | Excel export and import with `exceljs` (replaced the `xlsx` library) |
+| `backend/fechas.js` | Date/time helpers in Paraguay time (`America/Asuncion`) with `dayjs` |
+| `backend/pdf.js` | Server-side PDFs with `pdfkit` (loaded lazily; pinned to 0.15.2 for Node 18) |
+| `backend/pagos_recibos.js` | Unique payment register: sequential receipt numbers (R-000123), payments are voided instead of deleted, before/after audit |
+| `backend/codigos.js` | Codes and numbering: automatic enrollment numbers, certificate numbers (CE-/CR-/CN-YYYY-NNNN) |
+| `backend/constancia_imagen.js` | Payment certificate rendered as a PNG (SVG + `@resvg/resvg-js`) |
+| `backend/ia.js` | Single AI entry point: Claude if `ANTHROPIC_API_KEY` is set, otherwise Gemini; `IA_PROVIDER` forces one |
+| `backend/claude.js`, `backend/gemini.js` | AI clients for the WhatsApp bot and payment-receipt reading (`prompt_comprobante.js` holds the shared prompt) |
+| `backend/bot_tools.js` | Read-only tools for the WhatsApp bot — institutional info only (exam dates, schedules, document costs), never student data |
 | `par.js` | Standalone script to scan a WhatsApp QR locally and save the Baileys session |
-| `frontend/public/index.html` | ~976 KB single-page app |
+| `frontend/public/index.html` | ~1.5 MB (~22,000 lines) single-page app |
 | `frontend/public/registro.html` | Public self-registration form |
 | `frontend/public/inscripcion.html` | Public course enrollment form |
 
@@ -76,8 +94,10 @@ Static endpoints (carreras, cursos, periodos, institucion) use a simple 60-secon
 ### Inline migrations
 Schema changes are applied at startup via `try { db.prepare("ALTER TABLE …").run() } catch {}` blocks in `server.js`, right after `init()`. Add new migrations there.
 
-### WhatsApp (Evolution API)
-Required env vars: `EVOLUTION_URL`, `EVOLUTION_KEY`, `EVOLUTION_INSTANCE`. Most WA-sending code follows:
+### WhatsApp (Twilio or Evolution API)
+Outgoing messages go through Twilio when `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and `TWILIO_WHATSAPP_FROM` are set, unless `WA_PROVIDER=evolution` forces Evolution. Sending images (e.g. payment certificates) only works through Evolution. Evolution delivers incoming messages to `POST /webhook/whatsapp?k=<key>`; the key is generated on first start and stored in `configuracion` (or fixed with `WA_WEBHOOK_KEY`).
+
+Evolution path — required env vars: `EVOLUTION_URL`, `EVOLUTION_KEY`, `EVOLUTION_INSTANCE`. The sending code follows:
 ```js
 const r = await fetch(`${EVO_URL}/message/sendText/${EVO_INSTANCE}`, { method:'POST', headers:{apikey:EVO_KEY}, body:JSON.stringify({number, text}) });
 ```
@@ -96,9 +116,21 @@ Cron jobs send exam reminders (daily 8:00, every hour on weekdays), a watchdog r
 | `EVOLUTION_KEY` | Evolution API key |
 | `EVOLUTION_INSTANCE` | Evolution API instance name |
 | `ALLOWED_ORIGIN` | Comma-separated CORS origins (permissive if unset) |
+| `ANTHROPIC_API_KEY` | Claude API key for the WhatsApp bot and receipt reading (Gemini is used if unset) |
+| `CLAUDE_MODEL` | Claude model override (default `claude-opus-5-5`) |
+| `GEMINI_API_KEY` | Google AI Studio key (Gemini fallback) |
+| `IA_PROVIDER` | `claude` or `gemini` to force one AI provider |
+| `WA_PROVIDER` | `twilio` or `evolution` to force the WhatsApp sender |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` | Twilio WhatsApp credentials |
+| `WA_WEBHOOK_KEY` | Fixed key for the incoming WhatsApp webhook (otherwise auto-generated and stored in `configuracion`) |
+| `WA_INTERVALO_MS` | Interval between outgoing WhatsApp messages in ms (default 2500) |
+| `APP_URL` | Public app URL (default: the Railway URL) |
+| `AVISO_INACTIVO_DESDE` | Date from which an inactive student gets the automatic WhatsApp notice when a teacher loads scores (default `2026-12-04`) |
+| `ITS_TEST` | Set by the tests: no port, no cron jobs |
+| `SETUP_KEY` | Enables `GET /api/setup` (director password reset). 16+ characters; unset = endpoint disabled |
 
-### Emergency endpoints (no auth)
-- `GET /api/setup` — creates or resets the `director@its.edu.py` account (password: `director123`)
+### Emergency and public endpoints
+- `GET /api/setup?k=<SETUP_KEY>` — emergency reset of the `director@its.edu.py` password (creates the account if it was deleted). Disabled (404) unless the `SETUP_KEY` env var (16+ characters) is set; the key goes in `?k=` or the `x-setup-key` header. It sets a random password and returns it once in the response; every attempt is audited (`SETUP_FAIL`, `SETUP_RESET_DIRECTOR`). Note: `db.js` still creates the director with the default password `director123` on startup when the account is missing — change it after the first login.
 - `GET /api/logo` — public logo for the login screen
 
 ### Student login

@@ -1,6 +1,6 @@
 # ESTADO DEL PROYECTO — ITS Sistema
 
-> Actualizado: 2026-06-18  
+> Actualizado: 2026-11-30 — los números de línea (`~línea N`) de este archivo son de junio y ya se corrieron; ver «Actualización 2026-11-30» al final  
 > Leer este archivo al inicio de cada nueva conversación para retomar sin perder contexto.
 
 ---
@@ -10,9 +10,9 @@
 Sistema de gestión académica del Instituto Técnico Superior (Paraguay). Monolito Node.js + Express, SQLite, frontend HTML/JS sin framework, notificaciones por WhatsApp (Evolution API). Desplegado en Railway.
 
 **Archivos críticos:**
-- `backend/server.js` — ~8400 líneas, toda la lógica de backend
+- `backend/server.js` — ~14.600 líneas, toda la lógica de backend
 - `backend/db.js` — schema SQLite + `calcularPuntaje()`
-- `frontend/public/index.html` — ~1.2 MB, SPA completa
+- `frontend/public/index.html` — ~1,5 MB (~22.300 líneas), SPA completa
 
 ---
 
@@ -290,7 +290,7 @@ y que vencido lo bloquea nuevamente.
 - `backend/gemini.js`: cliente REST minimalista para Google AI Studio
   - `geminiChat(systemPrompt, historial, mensaje)` → texto de respuesta
   - `geminiLeerComprobante(base64, mime)` → JSON con monto/fecha/banco/remitente/estado
-  - Modelo: `gemini-2.0-flash` (v1beta REST, sin SDK)
+  - Modelo: `gemini-2.5-flash` (REST, sin SDK). Hoy el punto único de IA es `backend/ia.js`: usa Claude (`claude.js`) si hay `ANTHROPIC_API_KEY` y, si no, cae a Gemini
   - Variable requerida: `GEMINI_API_KEY` en Railway
 
 ### Webhook y procesamiento de mensajes entrantes
@@ -348,3 +348,15 @@ si `GEMINI_API_KEY` o variables EVOLUTION_* no están configuradas en Railway.
 - Reporte de compromisos vencidos para el director
 - Marcar compromiso como pagado automáticamente cuando el alumno regulariza todas las cuotas
 - El alumno en vista Mi Estado de Cuenta no ve el monto del compromiso en la grilla de cuotas individuales (solo en el banner)
+
+---
+
+## Actualización 2026-11-30
+
+- **Pruebas automáticas:** `npm test` (vitest + supertest) y `npm run test:notas`. Detalle en `tests/LEEME.md`. Las pruebas arrancan el servidor con `ITS_TEST=1` (sin puerto, sin cron, base temporal).
+- **Railway corre Node 18:** una librería solo ESM funciona en la compu y tira abajo el servidor en Railway (`ERR_REQUIRE_ESM`). Por eso `pdfkit` está fijado en 0.15.2 y `backend/pdf.js` lo carga recién al generar un PDF.
+- **Módulos nuevos en `backend/`:** `excel.js` (exceljs, reemplaza a `xlsx`), `fechas.js` (hora de Paraguay con dayjs), `pdf.js`, `pagos_recibos.js` (recibo único R-000123; los pagos se anulan en vez de borrarse), `codigos.js` (matrícula y numeración de constancias), `constancia_imagen.js` (constancia de pago en PNG), y para el bot de WhatsApp `ia.js`, `claude.js`, `gemini.js`, `prompt_comprobante.js` y `bot_tools.js`.
+- **WhatsApp:** se envía por Twilio si están `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` y `TWILIO_WHATSAPP_FROM`, salvo que `WA_PROVIDER=evolution` fuerce Evolution. El envío de imágenes solo funciona con Evolution. El webhook entrante exige una clave (`?k=`), guardada en `configuracion` o fijada con `WA_WEBHOOK_KEY`.
+- **Variables nuevas:** `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `GEMINI_API_KEY`, `IA_PROVIDER`, `WA_PROVIDER`, `TWILIO_*`, `WA_WEBHOOK_KEY`, `WA_INTERVALO_MS`, `APP_URL`, `AVISO_INACTIVO_DESDE`. La lista con la función de cada una está en `CLAUDE.md`.
+- **Aviso automático a inactivos:** desde el 4/12/2026 (`AVISO_INACTIVO_DESDE`), si un docente carga puntaje a un alumno Inactivo con teléfono, se le avisa por WhatsApp (máximo 1 aviso cada 14 días por alumno).
+- **Seguridad:** `GET /api/setup` (reseteo de emergencia del director) ya no está abierto. Solo funciona si en Railway está definida `SETUP_KEY` (16+ caracteres) y se pasa como `?k=` o en el header `x-setup-key`; pone una contraseña aleatoria, la muestra una sola vez y cada intento queda en auditoría (`SETUP_FAIL`, `SETUP_RESET_DIRECTOR`). Sin `SETUP_KEY` responde 404. Pendiente: `db.js` crea al director con la clave por defecto `director123` al arrancar si falta; conviene cambiarla en el primer ingreso.

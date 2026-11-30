@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
 const request = require('supertest');
@@ -24,6 +24,39 @@ describe('API', () => {
   it('sin sesión no se accede a los datos', async () => {
     expect((await request(app).get('/api/alumnos')).status).toBe(401);
     expect((await request(app).get('/api/examenes/calendario.pdf')).status).toBe(401);
+  });
+  describe('/api/setup: reseteo de emergencia del director (protegido con SETUP_KEY)', () => {
+    const CLAVE = 'clave-de-pruebas-0123456789';
+    const login = (password) => request(app).post('/api/login').send({ email: 'director@its.edu.py', password });
+    afterAll(() => { delete process.env.SETUP_KEY; });
+    it('sin SETUP_KEY configurada el endpoint no existe (404) y no toca la contraseña', async () => {
+      delete process.env.SETUP_KEY;
+      expect((await request(app).get('/api/setup')).status).toBe(404);
+      expect((await request(app).get('/api/setup?k=' + CLAVE)).status).toBe(404);
+      expect((await login('director123')).status).toBe(200);
+    });
+    it('con clave incorrecta o ausente responde 403, deja rastro en auditoría y no toca la contraseña', async () => {
+      process.env.SETUP_KEY = CLAVE;
+      expect((await request(app).get('/api/setup')).status).toBe(403);
+      expect((await request(app).get('/api/setup?k=otra-clave-cualquiera-12345')).status).toBe(403);
+      expect((await login('director123')).status).toBe(200);
+      expect(db.prepare("SELECT COUNT(*) n FROM auditoria WHERE accion='SETUP_FAIL'").get().n).toBeGreaterThanOrEqual(2);
+    });
+    it('con la clave correcta resetea a una contraseña aleatoria (ya no sirve director123)', async () => {
+      process.env.SETUP_KEY = CLAVE;
+      const r = await request(app).get('/api/setup').set('x-setup-key', CLAVE);
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(r.body.password).toMatch(/^[A-Za-z0-9_-]{12}$/);
+      expect((await login('director123')).status).toBe(401);
+      expect((await login(r.body.password)).status).toBe(200);
+      expect(db.prepare("SELECT COUNT(*) n FROM auditoria WHERE accion='SETUP_RESET_DIRECTOR'").get().n).toBe(1);
+      // también acepta la clave por ?k= (más cómodo desde el navegador)
+      expect((await request(app).get('/api/setup?k=' + CLAVE)).status).toBe(200);
+    });
+    it('una SETUP_KEY de menos de 16 caracteres se ignora (404)', async () => {
+      process.env.SETUP_KEY = 'corta';
+      expect((await request(app).get('/api/setup?k=corta')).status).toBe(404);
+    });
   });
   it('plantilla de alumnos: Excel válido (exceljs)', async () => {
     const r = await auth(request(app).get('/api/alumnos/plantilla')).buffer(true).parse((res, cb) => { const c = []; res.on('data', d => c.push(d)); res.on('end', () => cb(null, Buffer.concat(c))); });

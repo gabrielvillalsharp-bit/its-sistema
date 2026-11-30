@@ -3092,20 +3092,38 @@ app.get('/api/admin/descargar-db', auth(ADM), (req, res) => {
   res.sendFile(DB_PATH);
 });
 
-// ── ENDPOINT DE EMERGENCIA: recrear director si no existe ─────────────────────
-app.get('/api/setup', (req, res) => {
+// ── ENDPOINT DE EMERGENCIA: resetear la contraseña del director ───────────────────────────────────────
+// Antes estaba abierto: cualquiera que abriera /api/setup dejaba la contraseña del director en una clave conocida.
+// Ahora hace falta la clave de la variable de entorno SETUP_KEY (mínimo 16 caracteres), y la contraseña nueva es
+// aleatoria (se muestra una sola vez en la respuesta). Sin SETUP_KEY configurada el endpoint no existe (404).
+// La clave va como ?k=... o en el header x-setup-key. Cada intento, bueno o malo, queda en auditoría.
+// (Si el director no existe, db.js ya lo crea al arrancar; acá solo se recrea por si se borró con el sistema andando.)
+app.get('/api/setup', loginLimiter, (req, res) => {
+  const crypto = require('crypto');
+  const clave = String(process.env.SETUP_KEY || '');
+  if (clave.length < 16) return res.status(404).json({ error: 'No disponible' });
+  const dada = String(req.headers['x-setup-key'] || (typeof req.query.k === 'string' ? req.query.k : ''));
+  const hash = (s) => crypto.createHash('sha256').update(s).digest(); // mismo largo siempre: no filtra el largo de la clave
+  if (!crypto.timingSafeEqual(hash(dada), hash(clave))) {
+    audit('desconocido', 'SETUP_FAIL', 'usuarios', 'u_director', { motivo: 'clave_incorrecta' });
+    return res.status(403).json({ error: 'Clave incorrecta' });
+  }
   try {
+    const nueva = crypto.randomBytes(9).toString('base64url'); // 12 caracteres
+    const passwordHash = bcrypt.hashSync(nueva, 10);
     const existe = db.prepare("SELECT id FROM usuarios WHERE email='director@its.edu.py'").get();
     if (!existe) {
       db.prepare('INSERT INTO usuarios (id,nombre,apellido,email,password_hash,rol,activo) VALUES (?,?,?,?,?,?,1)')
-        .run('u_director','Director','Sistema','director@its.edu.py',bcrypt.hashSync('director123',10),'director');
-      res.json({ ok: true, mensaje: 'Director creado. Email: director@its.edu.py / Pass: director123' });
+        .run('u_director','Director','Sistema','director@its.edu.py',passwordHash,'director');
     } else {
-      // Resetear contraseña por si acaso
-      db.prepare("UPDATE usuarios SET password_hash=?, activo=1 WHERE email='director@its.edu.py'")
-        .run(bcrypt.hashSync('director123', 10));
-      res.json({ ok: true, mensaje: 'Contraseña del director reseteada a: director123' });
+      db.prepare("UPDATE usuarios SET password_hash=?, activo=1 WHERE email='director@its.edu.py'").run(passwordHash);
     }
+    audit('sistema', existe ? 'SETUP_RESET_DIRECTOR' : 'SETUP_CREAR_DIRECTOR', 'usuarios', 'u_director', null);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true, email: 'director@its.edu.py', password: nueva,
+      mensaje: `${existe ? 'Contraseña del director reseteada' : 'Director creado'}. Email: director@its.edu.py / Pass: ${nueva} — cambiala apenas entres.`
+    });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 app.post('/api/login', loginLimiter, (req, res) => {
