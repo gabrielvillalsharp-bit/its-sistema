@@ -52,6 +52,7 @@ This is an academic management system ("ITS — Instituto Técnico Superior") fo
 | `backend/pagos_recibos.js` | Unique payment register: sequential receipt numbers (R-000123), payments are voided instead of deleted, before/after audit |
 | `backend/codigos.js` | Codes and numbering: automatic enrollment numbers, certificate numbers (CE-/CR-/CN-YYYY-NNNN) |
 | `backend/constancia_imagen.js` | Payment certificate rendered as a PNG (SVG + `@resvg/resvg-js`) |
+| `backend/calendario_recuperatorios.js` | Calendario de recuperatorios finales: días hábiles seguidos en un rango, 1 examen por día por alumno, docente sin choque de hora (función pura) |
 | `backend/ia.js` | Single AI entry point: Claude if `ANTHROPIC_API_KEY` is set, otherwise Gemini; `IA_PROVIDER` forces one |
 | `backend/claude.js`, `backend/gemini.js` | AI clients for the WhatsApp bot and payment-receipt reading (`prompt_comprobante.js` holds the shared prompt) |
 | `backend/bot_tools.js` | Read-only tools for the WhatsApp bot — institutional info only (exam dates, schedules, document costs), never student data |

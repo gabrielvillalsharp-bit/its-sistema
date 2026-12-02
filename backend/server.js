@@ -10,6 +10,7 @@ const multer = require('multer');
 const { excelBuffer, leerFilas, leerObjetos } = require('./excel');
 const { pdfTabla, pdfInforme } = require('./pdf');
 const { fmtDMY, diasEntre } = require('./fechas');
+const { diasHabiles, programar } = require('./calendario_recuperatorios');
 const archiver = require('archiver');
 const rateLimit = require('express-rate-limit');
 const compression = require('compression');
@@ -1346,6 +1347,31 @@ try {
     }
   }
 } catch (e) { console.warn('Migración recuperatorios desfase:', e.message); }
+// ── MIGRACIÓN: Finales Recuperatorios del 2do Semestre 2026 — del 04 al 15/01/2027 (2026-12-02, pedido del director) ──────
+// Días hábiles SEGUIDOS (ya no «un día sí, un día no»); ningún alumno rinde 2 exámenes el mismo día. Usa el mismo generador del
+// botón «Generar Recuperatorios Finales» (calcularRecuperatoriosFinales) y crea cada examen con su aviso al docente.
+// Solo crea lo que falta: no pisa ni duplica finales recuperatorios ya cargados. Si algún examen no entra en el rango (p. ej. un
+// alumno con más exámenes que días) NO se da por terminada: se reintenta en el próximo arranque y completa lo que falte apenas
+// se corrijan los datos. Deja de intentarlo desde el 04/01/2027 (cuando ya empiezan los exámenes).
+{
+  try {
+    const per = db.prepare("SELECT id FROM periodos WHERE anio=2026 AND semestre=2").get();
+    const flag = db.prepare("SELECT 1 FROM configuracion WHERE clave='mig_recup_finales_2s_2026'").get();
+    if (per && !flag && hoyPY() < '2027-01-04') {
+      const r = calcularRecuperatoriosFinales(per.id, '2027-01-04', '2027-01-15');
+      if (r.error) throw new Error(r.error);
+      const { creados, errores } = crearRecuperatoriosFinales(r.resultado);
+      console.log(`[Migración] Finales recuperatorios 2do semestre (04–15/01/2027): ${creados} exámenes creados en ${r.dias_utilizados} días ✓`);
+      if (errores.length) console.warn('[Migración] Finales recuperatorios — no se crearon:', errores.join('; '));
+      if (r.sin_fecha.length) {
+        console.warn(`[Migración] Finales recuperatorios — ${r.sin_fecha.length} sin fecha (se reintenta en el próximo arranque):`,
+          r.sin_fecha.map(s => `${s.carrera} ${s.anio}° ${s.materia}: ${s.motivo}`).join(' | '));
+      } else {
+        db.prepare("INSERT OR IGNORE INTO configuracion (clave,valor) VALUES ('mig_recup_finales_2s_2026','1')").run();
+      }
+    }
+  } catch (e) { console.warn('Migración finales recuperatorios 2do semestre:', e.message); }
+}
 // ── MIGRACIÓN: quita el aviso "Exámenes del miércoles 14/10 suspendidos" (2026-10-19) ──────────────────────────
 // A pedido del director. Se desactiva igual que el botón de eliminar aviso (activo=0). NO toca la configuración
 // fechas_examen_suspendidas: esos 6 exámenes siguen ocultos para docentes y alumnos hasta que se reprogramen.
@@ -3940,11 +3966,7 @@ function aplicarCambioDeCarrera(alumnoId, usuarioId, antes) {
     }
   }
   resumen.matricula = reasignarMatriculaPorCarrera(alumnoId, usuarioId, 'cambio de carrera');
-  const cols = db.prepare("SELECT name FROM pragma_table_info('notas')").all().map(c => c.name);
-  const vacias = ['tp1', 'tp2', 'tp3', 'tp4', 'tp5', 'tp_total', 'parcial', 'parcial_recuperatorio', 'final_ord', 'final_recuperatorio', 'complementario', 'extraordinario', 'puntaje_total', 'nota_final'].filter(c => cols.includes(c)).map(c => `${c} IS NULL`);
-  if (cols.includes('director_pts')) vacias.push('(director_pts IS NULL OR director_pts=0)');
-  resumen.notas_vacias_quitadas = db.prepare(`DELETE FROM notas WHERE alumno_id=? AND estado='Pendiente' AND ${vacias.join(' AND ')}
-    AND asignacion_id IN (SELECT id FROM asignaciones WHERE COALESCE(curso_id,'') != ?)`).run(alumnoId, al.curso_id || '').changes;
+  resumen.notas_vacias_quitadas = quitarPlanillasVacias(alumnoId, "COALESCE(curso_id,'') != ?", [al.curso_id || '']);
   resumen.notas_creadas = al.curso_id ? crearNotasPendientes(alumnoId, al.curso_id) : 0;
   try {
     const ced = String(al.ci || '').replace(/\D/g, '');
@@ -3952,6 +3974,33 @@ function aplicarCambioDeCarrera(alumnoId, usuarioId, antes) {
       WHERE REPLACE(REPLACE(na.cedula,'.',''),' ','')=? AND nc.carrera_id=?`).get(ced, antes.carrera_id).n;
   } catch {}
   audit(usuarioId, 'CAMBIO_CARRERA', 'alumnos', alumnoId, resumen);
+  return resumen;
+}
+// Quita las planillas de notas VACÍAS de un alumno en las asignaciones que cumplan `filtroAsignaciones` (SQL sobre `asignaciones`, con `params`).
+// Vacía = Pendiente, sin ninguna nota ni puntos de dirección, sin asistencia y sin habilitaciones de examen. Lo que tiene algo se conserva.
+// Con `soloContar` no borra: devuelve cuántas quitaría. Devuelve cuántas quitó.
+function quitarPlanillasVacias(alumnoId, filtroAsignaciones, params, soloContar = false) {
+  const cols = db.prepare("SELECT name FROM pragma_table_info('notas')").all().map(c => c.name);
+  const vacias = ['tp1', 'tp2', 'tp3', 'tp4', 'tp5', 'tp_total', 'parcial', 'parcial_recuperatorio', 'final_ord', 'final_recuperatorio', 'complementario', 'extraordinario', 'puntaje_total', 'nota_final'].filter(c => cols.includes(c)).map(c => `${c} IS NULL`);
+  if (cols.includes('director_pts')) vacias.push('(director_pts IS NULL OR director_pts=0)');
+  const donde = `WHERE alumno_id=? AND estado='Pendiente' AND ${vacias.join(' AND ')}
+    AND NOT EXISTS (SELECT 1 FROM asistencia s WHERE s.alumno_id=notas.alumno_id AND s.asignacion_id=notas.asignacion_id)
+    AND NOT EXISTS (SELECT 1 FROM habilitaciones_examen h WHERE h.alumno_id=notas.alumno_id AND h.asignacion_id=notas.asignacion_id)
+    AND asignacion_id IN (SELECT id FROM asignaciones WHERE ${filtroAsignaciones})`;
+  if (soloContar) return db.prepare(`SELECT COUNT(*) n FROM notas ${donde}`).get(alumnoId, ...params).n;
+  return db.prepare(`DELETE FROM notas ${donde}`).run(alumnoId, ...params).changes;
+}
+// Cuando un alumno cambia de curso DENTRO de la misma carrera (p. ej. de 1.° B a 2.°) se quitan las planillas vacías del curso que deja.
+// Antes quedaban: el alumno seguía figurando en las materias del curso anterior (exámenes, listas, calendario de recuperatorios) y el cambio
+// no dejaba rastro en la auditoría (caso real: una alumna de 2.° con la ficha en 1.° B llegó a figurar en 11 exámenes para 10 días).
+// Solo toca el curso que deja, no los demás. Queda en la auditoría como CAMBIO_CURSO. `cursoAnteriorId` = curso que tenía antes del cambio.
+// Devuelve el resumen o null si no cambió de curso. (El cambio de carrera lo resuelve aplicarCambioDeCarrera.)
+function aplicarCambioDeCurso(alumnoId, usuarioId, cursoAnteriorId) {
+  const al = db.prepare('SELECT curso_id FROM alumnos WHERE id=?').get(alumnoId);
+  if (!al || !al.curso_id || !cursoAnteriorId || al.curso_id === cursoAnteriorId) return null;
+  const resumen = { curso_anterior: cursoAnteriorId, curso_nuevo: al.curso_id };
+  resumen.notas_vacias_quitadas = quitarPlanillasVacias(alumnoId, 'curso_id=?', [cursoAnteriorId]);
+  audit(usuarioId, 'CAMBIO_CURSO', 'alumnos', alumnoId, resumen);
   return resumen;
 }
 app.put('/api/alumnos/:id', auth(ADM), (req, res) => {
@@ -3977,6 +4026,8 @@ app.put('/api/alumnos/:id', auth(ADM), (req, res) => {
   );
   // Si pasó a otra carrera: matrícula, curso y planillas de la carrera nueva (ver aplicarCambioDeCarrera)
   const cambioCarrera = (carrera_id && carrera_id !== actual.carrera_id) ? aplicarCambioDeCarrera(req.params.id, req.user.id, { carrera_id: actual.carrera_id, curso_id: actual.curso_id }) : null;
+  // Si cambió de curso dentro de la misma carrera: se quitan las planillas vacías del curso que deja (ver aplicarCambioDeCurso)
+  const cambioCurso = (!cambioCarrera && curso_id !== undefined && actual.curso_id && (curso_id || null) !== actual.curso_id) ? aplicarCambioDeCurso(req.params.id, req.user.id, actual.curso_id) : null;
   // Al asignar o cambiar el curso, crear las planillas de notas que falten (período activo y semestre en curso).
   // Antes no se creaban: el alumno quedaba con materias sin planilla y con notas/asistencia en blanco.
   const cursoFinalAl = db.prepare('SELECT curso_id FROM alumnos WHERE id=?').get(req.params.id)?.curso_id || null;
@@ -3992,7 +4043,7 @@ app.put('/api/alumnos/:id', auth(ADM), (req, res) => {
     const nuevoEmail = emailTrasRenombrar(actual.usuario_id, actual.nombre, actual.apellido, nuevoNombre, nuevoApellido, ciRaw);
     if (nuevoEmail) db.prepare('UPDATE usuarios SET email=? WHERE id=?').run(nuevoEmail, actual.usuario_id);
   }
-  res.json({ ok: true, cambio_carrera: cambioCarrera, matricula_cambio: cambioCarrera ? cambioCarrera.matricula : null });
+  res.json({ ok: true, cambio_carrera: cambioCarrera, cambio_curso: cambioCurso, matricula_cambio: cambioCarrera ? cambioCarrera.matricula : null });
 });
 // ── CREAR/ACTUALIZAR ACCESOS MASIVOS ─────────────────────────────────────────
 app.post('/api/alumnos/crear-accesos', auth(ADM), (req, res) => {
@@ -6003,152 +6054,181 @@ app.post('/api/examenes/crear-recuperatorios-parciales', auth(ADM), (req, res) =
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
-// ── RECUPERATORIOS FINALES — Preview automático ──────────────────────────────
-// Excepción total al cronograma normal: acá SÍ se ignora el día de clase real
-// de cada asignación (a diferencia de los recuperatorios parciales) porque el
-// director pidió que cada alumno rinda 1 materia por día hasta terminar, sin
-// importar qué día de la semana le tocaría esa materia.
-// El director pidió que el calendario se arme para TODAS las materias del
-// período activo, sin importar si el final ordinario ya se cargó o siquiera
-// se rindió todavía — la fecha se publica igual (el pago/habilitación sigue
-// siendo requisito aparte para que el docente pueda cargar la nota de cada
-// alumno puntual, pero no condiciona si la fecha existe). Se toman todos los
-// alumnos Activos de cada curso (no solo los que ya tienen nota) para armar
-// el grafo de conflictos (dos materias no pueden coincidir el mismo día si
-// comparten al menos un alumno) y se colorea en la menor cantidad de días
-// posible a partir de fecha_inicio, saltando sábados y domingos.
-app.get('/api/examenes/preview-recuperatorios-finales', auth(ADM), (req, res) => {
-  try {
-    const periodo = db.prepare('SELECT id FROM periodos WHERE activo=1').get();
-    if (!periodo) return res.status(400).json({ error: 'No hay período activo' });
+// ── RECUPERATORIOS FINALES — cálculo, creación y endpoints ───────────────────
+// Excepción al cronograma normal: se ignora el día de clase de cada materia. Los exámenes van en días hábiles
+// SEGUIDOS (lunes a viernes) dentro de un rango pedido por el director (?fecha_inicio=…&fecha_fin=…, 'YYYY-MM-DD'),
+// sin la regla de "un día sí, un día no". Único límite por alumno: no rinde 2 exámenes el mismo día. Un docente
+// tampoco tiene 2 a la misma hora el mismo día (la clase unificada es un solo examen). Lo que no entre en el rango
+// vuelve en `sin_fecha`: jamás se corre fuera de él. El cálculo está en backend/calendario_recuperatorios.js.
+// Solo se programan las materias del período que tienen Final Ordinario cargado (Electricidad e Introducción a la
+// Enfermería no tienen final ordinario, así que tampoco recuperatorio). Período: ?periodo_id=; si no, el semestre en curso.
+// La fecha se publica para todos los alumnos Activos del curso; el pago/habilitación sigue siendo requisito aparte
+// para que el docente pueda cargar la nota de cada alumno.
+// Lo usan el botón «Generar Recuperatorios Finales» (vista previa + confirmar) y la migración mig_recup_finales_2s_2026.
 
-    let fechaInicio = (req.query.fecha_inicio || '2026-08-03').slice(0, 10);
-    // Si cae sábado/domingo, correr al lunes siguiente
-    {
-      const d = new Date(fechaInicio + 'T12:00:00');
-      if (d.getDay() === 6) d.setDate(d.getDate() + 2);
-      else if (d.getDay() === 0) d.setDate(d.getDate() + 1);
-      fechaInicio = d.toISOString().slice(0, 10);
+// Calcula el calendario SIN escribir nada. Devuelve { error } o el resumen que muestra la vista previa.
+function calcularRecuperatoriosFinales(periodoId, fechaInicio, fechaFin) {
+  const periodo = periodoId ? db.prepare('SELECT id, nombre FROM periodos WHERE id=?').get(periodoId) : null;
+  if (!periodo) return { error: 'No hay período' };
+  const dias = diasHabiles(fechaInicio, fechaFin);
+  if (!dias.length) return { error: 'Indicá fecha_inicio y fecha_fin (con al menos un día de lunes a viernes)' };
+
+  const yaRecup = new Set(
+    db.prepare("SELECT asignacion_id FROM examenes WHERE tipo='final_recuperatorio'").all().map(r => r.asignacion_id)
+  );
+
+  const asigs = db.prepare(`
+    SELECT a.id as asignacion_id, a.docente_id, a.curso_id, a.dia, a.turno,
+      m.nombre as materia_nombre,
+      cu.anio as curso_anio, cu.division as curso_division,
+      ca.nombre as carrera_nombre,
+      u.nombre as doc_nombre, u.apellido as doc_apellido,
+      EXISTS (SELECT 1 FROM examenes e WHERE e.asignacion_id=a.id AND e.tipo IN ('final_ord','final_ordinario')) as tiene_final
+    FROM asignaciones a
+    JOIN materias m  ON a.materia_id  = m.id
+    JOIN cursos cu   ON a.curso_id    = cu.id
+    JOIN carreras ca ON cu.carrera_id = ca.id
+    JOIN docentes d  ON a.docente_id  = d.id
+    JOIN usuarios u  ON d.usuario_id  = u.id
+    WHERE a.periodo_id = ?
+  `).all(periodo.id);
+
+  // Alumnos Activos del curso + los que tienen planilla de notas en la materia (por si cursan en otro curso)
+  const activosPorCurso = {};
+  const alumnosDe = a => {
+    if (!activosPorCurso[a.curso_id]) {
+      activosPorCurso[a.curso_id] = db.prepare("SELECT id, nombre, apellido FROM alumnos WHERE curso_id=? AND estado='Activo'").all(a.curso_id);
     }
+    const m = new Map(activosPorCurso[a.curso_id].map(x => [x.id, x]));
+    db.prepare("SELECT al.id, al.nombre, al.apellido FROM notas n JOIN alumnos al ON al.id=n.alumno_id WHERE n.asignacion_id=? AND al.estado='Activo'")
+      .all(a.asignacion_id).forEach(x => m.set(x.id, x));
+    return [...m.values()];
+  };
 
-    const yaRecup = new Set(
-      db.prepare("SELECT asignacion_id FROM examenes WHERE tipo='final_recuperatorio'").all().map(r => r.asignacion_id)
-    );
+  // Clase unificada = mismo docente + misma materia + mismo día y turno de clase en varios cursos → un solo examen
+  const norm = s => (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+  const grupos = {};
+  const yaProgramadas = new Set();
+  const sinFinal = [];
+  asigs.forEach(a => {
+    if (yaRecup.has(a.asignacion_id)) { yaProgramadas.add(a.asignacion_id); return; }
+    if (!a.tiene_final) { sinFinal.push(`${a.carrera_nombre} ${a.curso_anio}° — ${a.materia_nombre}`); return; }
+    const alumnos = alumnosDe(a);
+    if (!alumnos.length) return; // curso sin alumnos activos — nada que programar
+    const key = `${a.docente_id}|${norm(a.materia_nombre)}|${norm(a.dia)}|${a.turno || ''}`;
+    if (!grupos[key]) grupos[key] = { id: key, docente_id: a.docente_id, hora: a.turno === 2 ? '20:40' : '19:00', items: [], alumnos: new Map() };
+    grupos[key].items.push({ a, alumnos });
+    alumnos.forEach(al => grupos[key].alumnos.set(al.id, al));
+  });
 
-    const asigs = db.prepare(`
-      SELECT a.id as asignacion_id, a.docente_id, a.curso_id,
-        m.nombre as materia_nombre,
-        cu.anio as curso_anio, cu.division as curso_division,
-        ca.nombre as carrera_nombre,
-        u.nombre as doc_nombre, u.apellido as doc_apellido
-      FROM asignaciones a
-      JOIN materias m  ON a.materia_id  = m.id
-      JOIN cursos cu   ON a.curso_id    = cu.id
-      JOIN carreras ca ON cu.carrera_id = ca.id
-      JOIN docentes d  ON a.docente_id  = d.id
-      JOIN usuarios u  ON d.usuario_id  = u.id
-      WHERE a.periodo_id = ?
-    `).all(periodo.id);
+  const lista = Object.values(grupos);
+  // Recuperatorios finales que YA existen en el rango (de una generación anterior): lo nuevo no puede chocar con ellos
+  const previos = db.prepare(`SELECT e.asignacion_id, e.fecha, e.hora, a.docente_id, a.curso_id FROM examenes e JOIN asignaciones a ON a.id=e.asignacion_id
+    WHERE e.tipo='final_recuperatorio' AND a.periodo_id=? AND e.fecha BETWEEN ? AND ?`).all(periodo.id, fechaInicio, fechaFin)
+    .map(p => ({ fecha: p.fecha, hora: p.hora, docente_id: p.docente_id, alumnos: alumnosDe({ asignacion_id: p.asignacion_id, curso_id: p.curso_id }).map(x => x.id) }));
+  const { asignados, sinFecha } = programar({
+    grupos: lista.map(g => ({ id: g.id, docente_id: g.docente_id, hora: g.hora, alumnos: [...g.alumnos.keys()] })),
+    dias,
+    previos
+  });
+  const fechaDeGrupo = new Map(asignados.map(x => [x.id, x.fecha]));
+  const sinFechaDe = new Map(sinFecha.map(x => [x.id, x]));
+  // Si el problema es un alumno con más exámenes que días en el rango, se lo nombra para que el director lo resuelva
+  const motivoDe = g => {
+    const x = sinFechaDe.get(g.id);
+    if (x?.causa === 'alumno') {
+      const al = g.alumnos.get(x.alumno_id);
+      return `${al ? `${al.apellido || ''}, ${al.nombre || ''}`.trim() : 'Un alumno'} tiene ${x.examenes_alumno} exámenes y el rango solo tiene ${dias.length} días hábiles`;
+    }
+    return x?.motivo;
+  };
 
-    const alumnosCurso = {};
-    [...new Set(asigs.map(a => a.curso_id))].forEach(cid => {
-      alumnosCurso[cid] = db.prepare("SELECT id, nombre, apellido FROM alumnos WHERE curso_id=? AND estado='Activo'").all(cid);
-    });
-
-    const grupos = {};   // asignacion_id -> { info, alumnos: [{id,nombre}] }
-    const yaProgramadas = new Set();
-    asigs.forEach(a => {
-      if (yaRecup.has(a.asignacion_id)) { yaProgramadas.add(a.asignacion_id); return; }
-      const alumnos = alumnosCurso[a.curso_id] || [];
-      if (!alumnos.length) return; // curso sin alumnos activos — nada que programar
-      grupos[a.asignacion_id] = {
+  const resultado = [];
+  const sin_fecha = [];
+  const todosAlumnos = new Set();
+  lista.forEach(g => {
+    const fecha = fechaDeGrupo.get(g.id);
+    g.items.forEach(({ a, alumnos }) => {
+      const base = {
         asignacion_id: a.asignacion_id,
         materia: a.materia_nombre,
         carrera: a.carrera_nombre,
         anio: a.curso_anio,
         division: a.curso_division,
-        docente_id: a.docente_id,
-        docente: `${a.doc_apellido||''}, ${a.doc_nombre||''}`,
-        alumnos: alumnos.map(al => ({ id: al.id, nombre: `${al.apellido||''}, ${al.nombre||''}` }))
+        docente: `${a.doc_apellido || ''}, ${a.doc_nombre || ''}`
       };
-    });
-
-    const ids = Object.keys(grupos);
-
-    // Grafo de conflictos: dos asignaciones "chocan" si comparten un alumno
-    const adj = {};
-    ids.forEach(id => adj[id] = new Set());
-    const porAlumno = {};
-    ids.forEach(id => grupos[id].alumnos.forEach(al => {
-      (porAlumno[al.id] = porAlumno[al.id] || []).push(id);
-    }));
-    Object.values(porAlumno).forEach(idsAl => {
-      for (let i = 0; i < idsAl.length; i++)
-        for (let j = i + 1; j < idsAl.length; j++) {
-          adj[idsAl[i]].add(idsAl[j]);
-          adj[idsAl[j]].add(idsAl[i]);
-        }
-    });
-
-    // Coloreo greedy (Welsh–Powell): más conflictivos primero → menos días usados
-    const orden = ids.slice().sort((a, b) => adj[b].size - adj[a].size);
-    const color = {};
-    orden.forEach(id => {
-      const usados = new Set([...adj[id]].map(n => color[n]).filter(c => c !== undefined));
-      let c = 0;
-      while (usados.has(c)) c++;
-      color[id] = c;
-    });
-    const diasUtilizados = ids.length ? Math.max(...Object.values(color)) + 1 : 0;
-
-    const fechaDelDia = offset => {
-      let d = new Date(fechaInicio + 'T12:00:00');
-      let restante = offset;
-      while (restante > 0) {
-        d.setDate(d.getDate() + 1);
-        if (d.getDay() !== 0 && d.getDay() !== 6) restante--;
-      }
-      return d.toISOString().slice(0, 10);
-    };
-    const addMin = (hhmm, mins) => {
-      const [h, m] = hhmm.split(':').map(Number);
-      const total = (h * 60 + m + mins) % (24 * 60);
-      return String(Math.floor(total / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0');
-    };
-
-    // Staggerar hora si el mismo docente cae más de una vez el mismo día
-    const docenteDiaCount = {};
-    const resultado = ids.map(id => {
-      const g = grupos[id];
-      const fecha = fechaDelDia(color[id]);
-      const key = `${g.docente_id}|${fecha}`;
-      const n = docenteDiaCount[key] || 0;
-      docenteDiaCount[key] = n + 1;
-      return {
-        asignacion_id: g.asignacion_id,
-        materia: g.materia,
-        carrera: g.carrera,
-        anio: g.anio,
-        division: g.division,
-        docente: g.docente,
+      if (!fecha) { sin_fecha.push({ ...base, motivo: motivoDe(g) }); return; }
+      alumnos.forEach(al => todosAlumnos.add(al.id));
+      resultado.push({
+        ...base,
         fecha,
-        hora: addMin('19:00', n * 90),
-        alumnos: g.alumnos,
-        cantidad_alumnos: g.alumnos.length,
-        dia_indice: color[id] + 1
-      };
-    }).sort((a, b) => a.fecha.localeCompare(b.fecha) || a.carrera.localeCompare(b.carrera));
-
-    req.app.locals._prevRecupFinal = resultado;
-
-    res.json({
-      resultado,
-      fecha_inicio: fechaInicio,
-      dias_utilizados: diasUtilizados,
-      total_examenes: ids.length,
-      total_alumnos: Object.keys(porAlumno).length,
-      ya_programadas: yaProgramadas.size
+        hora: g.hora,
+        unificado: g.items.length > 1,
+        alumnos: alumnos.map(al => ({ id: al.id, nombre: `${al.apellido || ''}, ${al.nombre || ''}` })),
+        cantidad_alumnos: alumnos.length,
+        dia_indice: dias.indexOf(fecha) + 1
+      });
     });
+  });
+  resultado.sort((a, b) => a.fecha.localeCompare(b.fecha) || a.hora.localeCompare(b.hora) || a.carrera.localeCompare(b.carrera));
+
+  return {
+    resultado,
+    sin_fecha,
+    sin_final_ordinario: sinFinal,
+    periodo: periodo.nombre,
+    fecha_inicio: fechaInicio,
+    fecha_fin: fechaFin,
+    dias_habiles: dias.length,
+    dias_utilizados: new Set(resultado.map(r => r.fecha)).size,
+    total_examenes: resultado.length,
+    total_alumnos: todosAlumnos.size,
+    ya_programadas: yaProgramadas.size
+  };
+}
+
+// Crea los exámenes calculados (uno por asignación) y deja un aviso al docente de cada materia. No duplica los ya creados.
+function crearRecuperatoriosFinales(pendientes) {
+  let creados = 0;
+  const errores = [];
+  pendientes.forEach((p, i) => {
+    const asig = db.prepare('SELECT periodo_id FROM asignaciones WHERE id=?').get(p.asignacion_id);
+    if (!asig) { errores.push(`${p.materia}: la materia ya no existe`); return; }
+    const ya = db.prepare("SELECT id FROM examenes WHERE asignacion_id=? AND tipo='final_recuperatorio'").get(p.asignacion_id);
+    if (ya) { errores.push(`${p.materia}: ya existe`); return; }
+
+    // El período sale de la propia materia (no del "período activo"): si no, el examen queda en otro semestre y el alumno no lo ve
+    const id = 'ex_' + (Date.now() + i) + '_frp';
+    db.prepare('INSERT INTO examenes (id,asignacion_id,tipo,fecha,hora,periodo_id,puntos_max) VALUES (?,?,?,?,?,?,?)')
+      .run(id, p.asignacion_id, 'final_recuperatorio', p.fecha, p.hora || null, asig.periodo_id || null, 50);
+    creados++;
+
+    try {
+      const info = db.prepare(`
+        SELECT u.id as doc_uid FROM asignaciones a
+        JOIN docentes d ON a.docente_id=d.id JOIN usuarios u ON d.usuario_id=u.id
+        WHERE a.id=?`).get(p.asignacion_id);
+      if (info) {
+        const avId = 'av_frp_' + (Date.now() + i);
+        db.prepare('INSERT INTO avisos (id,titulo,contenido,tipo,fijado,destinatario,usuario_id) VALUES (?,?,?,?,?,?,?)').run(
+          avId,
+          `📋 Final Recuperatorio — ${p.materia}`,
+          `Se programó el Final Recuperatorio de <strong>${p.materia}</strong> (${p.carrera} ${p.anio}°) para el <strong>${fmtDMY(p.fecha)}</strong> a las <strong>${p.hora}</strong>. Alumnos: ${p.cantidad_alumnos} (recordá que solo pueden rendir los que hayan pagado y estén habilitados).`,
+          'info', 0, 'docentes', info.doc_uid
+        );
+      }
+    } catch(avErr) { console.error('Aviso docente final recuperatorio error:', avErr.message); }
+  });
+  return { creados, errores };
+}
+
+app.get('/api/examenes/preview-recuperatorios-finales', auth(ADM), (req, res) => {
+  try {
+    const periodoId = req.query.periodo_id ? parseInt(req.query.periodo_id, 10) : (periodoVigenteId() || db.prepare('SELECT id FROM periodos WHERE activo=1').get()?.id);
+    const r = calcularRecuperatoriosFinales(periodoId, String(req.query.fecha_inicio || '').slice(0, 10), String(req.query.fecha_fin || '').slice(0, 10));
+    if (r.error) return res.status(400).json({ error: r.error });
+    req.app.locals._prevRecupFinal = r.resultado;
+    res.json(r);
   } catch(e) {
     console.error('[RECUP-FINAL-PREVIEW] Error:', e.message);
     res.status(500).json({ error: e.message });
@@ -6160,35 +6240,7 @@ app.post('/api/examenes/crear-recuperatorios-finales', auth(ADM), (req, res) => 
     const pendientes = req.app.locals._prevRecupFinal;
     if (!pendientes?.length) return res.status(400).json({ error: 'No hay preview generado. Usá "Generar" primero.' });
 
-    const periodo = db.prepare('SELECT id FROM periodos WHERE activo=1').get();
-    let creados = 0;
-    const errores = [];
-
-    pendientes.forEach((p, i) => {
-      const ya = db.prepare("SELECT id FROM examenes WHERE asignacion_id=? AND tipo='final_recuperatorio'").get(p.asignacion_id);
-      if (ya) { errores.push(`${p.materia}: ya existe`); return; }
-
-      const id = 'ex_' + (Date.now() + i) + '_frp';
-      db.prepare('INSERT INTO examenes (id,asignacion_id,tipo,fecha,hora,periodo_id,puntos_max) VALUES (?,?,?,?,?,?,?)')
-        .run(id, p.asignacion_id, 'final_recuperatorio', p.fecha, p.hora || null, periodo?.id || null, 50);
-      creados++;
-
-      try {
-        const info = db.prepare(`
-          SELECT u.id as doc_uid FROM asignaciones a
-          JOIN docentes d ON a.docente_id=d.id JOIN usuarios u ON d.usuario_id=u.id
-          WHERE a.id=?`).get(p.asignacion_id);
-        if (info) {
-          const avId = 'av_frp_' + (Date.now() + i);
-          db.prepare('INSERT INTO avisos (id,titulo,contenido,tipo,fijado,destinatario,usuario_id) VALUES (?,?,?,?,?,?,?)').run(
-            avId,
-            `📋 Final Recuperatorio — ${p.materia}`,
-            `Se programó el Final Recuperatorio de <strong>${p.materia}</strong> (${p.carrera} ${p.anio}°) para el <strong>${p.fecha}</strong> a las <strong>${p.hora}</strong>. Alumnos: ${p.cantidad_alumnos} (recordá que solo pueden rendir los que hayan pagado y estén habilitados).`,
-            'info', 0, 'docentes', info.doc_uid
-          );
-        }
-      } catch(avErr) { console.error('Aviso docente final recuperatorio error:', avErr.message); }
-    });
+    const { creados, errores } = crearRecuperatoriosFinales(pendientes);
 
     audit(req.user.id, 'CREAR_RECUPERATORIOS_FINALES', 'examenes', 'bulk', { creados, errores: errores.length });
     req.app.locals._prevRecupFinal = null;
@@ -7898,6 +7950,8 @@ app.put('/api/alumnos/:id/asignar', auth(ADM), (req, res) => {
     }
   }
   const cambioCarrera = (carrera_id && carrera_id !== anterior.carrera_id) ? aplicarCambioDeCarrera(al.id, req.user.id, anterior) : null;
+  // Mismo curso → otro curso de la misma carrera: se quitan las planillas vacías del curso que deja (ver aplicarCambioDeCurso)
+  const cambioCurso = (!cambioCarrera && curso_id && anterior.curso_id && curso_id !== anterior.curso_id) ? aplicarCambioDeCurso(al.id, req.user.id, anterior.curso_id) : null;
   const nuevaCarr = carrera_id ? db.prepare('SELECT nombre FROM carreras WHERE id=?').get(carrera_id) : null;
   const nuevoCurso = curso_id ? db.prepare('SELECT anio,division FROM cursos WHERE id=?').get(curso_id) : null;
   audit(req.user.id, 'ASIGNAR', 'alumnos', req.params.id, {
@@ -7906,7 +7960,7 @@ app.put('/api/alumnos/:id/asignar', auth(ADM), (req, res) => {
     carrera_nombre: nuevaCarr?.nombre || null,
     curso_desc: nuevoCurso ? `${nuevoCurso.anio}°${nuevoCurso.division && nuevoCurso.division!=='U'?' '+nuevoCurso.division:''}` : null
   });
-  res.json({ ok: true, cambio_carrera: cambioCarrera, matricula_cambio: cambioCarrera ? cambioCarrera.matricula : null });
+  res.json({ ok: true, cambio_carrera: cambioCarrera, cambio_curso: cambioCurso, matricula_cambio: cambioCarrera ? cambioCarrera.matricula : null });
 });
 // Para un alumno que YA fue pasado de carrera antes de existir esta regla: aplica lo que dependía de la carrera (matrícula, planillas vacías).
 // Body: { carrera_anterior_id }. Solo director.
@@ -7917,6 +7971,57 @@ app.post('/api/alumnos/:id/aplicar-cambio-carrera', auth(ADM), (req, res) => {
   const r = aplicarCambioDeCarrera(req.params.id, req.user.id, { carrera_id: ant, curso_id: null });
   if (!r) return res.status(400).json({ error: 'El alumno ya está en esa carrera (o no tiene carrera)' });
   res.json({ ok: true, cambio_carrera: r });
+});
+
+// ── REGULARIZAR ALUMNOS ──────────────────────────────────────────────────────
+// Datos que quedaron de ANTES de que el sistema limpiara los cambios de carrera y de curso (casos reales, 2026). Solo Activos e Inactivos:
+// retirados y egresados quedan como historial. GET = vista previa (no cambia nada). POST = aplica; cada cambio queda en la auditoría.
+//  · matrícula de OTRA carrera → la siguiente de su carrera actual (la anterior queda en la auditoría, igual que en un cambio de carrera)
+//  · planillas VACÍAS de otra carrera → se quitan (misma regla que aplicarCambioDeCarrera; lo que tiene datos se conserva)
+//  · planillas vacías en otro curso de la MISMA carrera → solo se listan: no se sabe cuál de los dos cursos es el correcto. Se resuelve
+//    corrigiendo el curso en la ficha del alumno (aplicarCambioDeCurso quita las vacías del curso que deja)
+//  · activos sin curso → solo se listan (hay que decidir a qué carrera y curso van)
+function regularizarAlumnos(aplicar, usuarioId) {
+  const alumnos = db.prepare(`SELECT al.id, al.nombre, al.apellido, al.ci, al.estado, al.matricula, al.carrera_id, al.curso_id, ca.nombre carrera, ca.codigo
+    FROM alumnos al LEFT JOIN carreras ca ON ca.id=al.carrera_id WHERE al.estado IN ('Activo','Inactivo') ORDER BY al.apellido, al.nombre`).all();
+  const out = { aplicado: !!aplicar, matriculas: [], planillas_otra_carrera: [], revisar_curso: [], sin_curso: [] };
+  const base = (a) => ({ alumno_id: a.id, alumno: `${a.apellido || ''}, ${a.nombre || ''}`.trim(), estado: a.estado, carrera: a.carrera || null });
+  const otraCarrera = 'curso_id IN (SELECT id FROM cursos WHERE carrera_id != ?)';
+  db.transaction(() => {
+    alumnos.forEach(a => {
+      if (a.carrera_id && a.matricula && String(a.matricula).trim() && a.codigo && String(a.matricula).split('-')[0] !== a.codigo) {
+        const fila = { ...base(a), matricula_actual: a.matricula, matricula_nueva: null };
+        if (aplicar) fila.matricula_nueva = reasignarMatriculaPorCarrera(a.id, usuarioId, 'regularización de datos')?.nueva || null;
+        out.matriculas.push(fila);
+      }
+      if (a.carrera_id) {
+        const n = quitarPlanillasVacias(a.id, otraCarrera, [a.carrera_id], true);
+        if (n) {
+          if (aplicar) audit(usuarioId, 'REGULARIZACION_PLANILLAS', 'alumnos', a.id, { carrera: a.carrera_id, planillas_vacias_quitadas: quitarPlanillasVacias(a.id, otraCarrera, [a.carrera_id]) });
+          out.planillas_otra_carrera.push({ ...base(a), planillas_vacias: n });
+        }
+      }
+      if (a.curso_id && a.carrera_id) {
+        db.prepare(`SELECT DISTINCT x.curso_id FROM notas n JOIN asignaciones x ON x.id=n.asignacion_id JOIN cursos cu ON cu.id=x.curso_id
+          WHERE n.alumno_id=? AND x.curso_id != ? AND cu.carrera_id=?`).all(a.id, a.curso_id, a.carrera_id).forEach(({ curso_id }) => {
+          const n = quitarPlanillasVacias(a.id, 'curso_id=?', [curso_id], true);
+          if (n) out.revisar_curso.push({ ...base(a), curso_ficha: a.curso_id, curso_planillas: curso_id, planillas_vacias: n });
+        });
+      }
+      if (a.estado === 'Activo' && !a.curso_id) out.sin_curso.push({ ...base(a), ci: a.ci || null });
+    });
+  })();
+  return out;
+}
+app.get('/api/admin/regularizar-alumnos', auth(ADM), (req, res) => {
+  try { res.json(regularizarAlumnos(false, req.user.id)); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/regularizar-alumnos', auth(ADM), (req, res) => {
+  try {
+    const r = regularizarAlumnos(true, req.user.id);
+    if (r.matriculas.length || r.planillas_otra_carrera.length) audit(req.user.id, 'REGULARIZACION_ALUMNOS', 'alumnos', 'lote', { matriculas: r.matriculas.length, planillas_otra_carrera: r.planillas_otra_carrera.length, revisar_curso: r.revisar_curso.length, sin_curso: r.sin_curso.length });
+    res.json(r);
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── PREVISUALIZAR SIN ASIGNAR ─────────────────────────────────────────────────
@@ -9040,8 +9145,9 @@ cron.schedule('30 2 * * *', () => {
 
 console.log('⏰ Backup programado: todos los días a las 23:00 (hora Paraguay) → Volume + GitHub');
 
-// Backup inmediato al iniciar (5s de gracia para que la DB esté lista)
-setTimeout(() => hacerBackupAutomatico(), 5000);
+// Backup inmediato al iniciar (5s de gracia para que la DB esté lista).
+// No en las pruebas automáticas (ITS_TEST): copiaban la base de prueba a backups/ y la rotación de 1 sola copia ITS_auto_* borraba el respaldo real.
+if (!process.env.ITS_TEST) setTimeout(() => hacerBackupAutomatico(), 5000);
 
 // ── DIAGNÓSTICO Y LIMPIEZA DE DISCO ─────────────────────────────────────────
 app.get('/api/admin/disco', auth(ADM), (req, res) => {
