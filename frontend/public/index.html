@@ -1427,6 +1427,7 @@ const _NAV_ICO={
   'repositorio':'M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z',
   'repositorio-programas':'M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z',
   'repositorio-contenidos':'M5 19a2 2 0 01-2-2V7a2 2 0 012-2h4l2 2h4a2 2 0 012 2v1M5 19h14a2 2 0 002-2v-5a2 2 0 00-2-2H9a2 2 0 00-2 2v5a2 2 0 01-2 2z',
+  'habilitaciones-docente':'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z',
   'registro-habilitados':'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z',
   'escala':          'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',
   'usuarios':        'M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z',
@@ -1469,6 +1470,7 @@ function navFor(r){
     ]},
     {g:'Mi área',i:[
       {id:'mi-portal',l:'Mi portal',c:'#1f8246',r:['docente','alumno']},
+      {id:'habilitaciones-docente',l:'Habilitados a rendir',c:'#c0392b',r:['docente']},
       {id:'mis-examenes',l:'Mis exámenes',c:'#1565c0',r:['alumno']},
     ]},
     {g:'Cuenta',i:[
@@ -2189,76 +2191,82 @@ async function pgDash(el){
 
 // ── Página "Alumnos habilitados a rendir" (Docente) ──────────────────────────
 const _DOCHAB_TIPO_LBL={parcial_recuperatorio:'Parcial Recup.',final_ord:'Final Ord.',final_recuperatorio:'Final Recup.',complementario:'Complementario',extraordinario:'Extraordinario ⚡'};
+// Solo lectura: el docente elige una de sus materias y el examen, y ve quiénes están habilitados.
 async function pgHabilitacionesDocente(el){
-  el.innerHTML='<div class="ph"><h3>🔓 Alumnos habilitados a rendir</h3></div>'+skeletonTable(3,5);
+  const titulo='<div class="ph"><h3>🔓 Alumnos habilitados a rendir</h3></div>';
+  el.innerHTML=titulo+skeletonTable(3,5);
   try{
-    const [habsDoc,asigs]=await Promise.all([
-      api('GET','/api/docente/habilitados').catch(()=>[]),
+    const [habs,asigs]=await Promise.all([
+      api('GET','/api/docente/habilitados'),
       me.docenteId?api('GET','/api/asignaciones?docente_id='+me.docenteId).catch(()=>[]):Promise.resolve([]),
     ]);
-    W._docHabs=habsDoc||[];
-    const materias=[...new Map((asigs||[]).map(a=>[a.materia_nombre,a.materia_nombre])).values()].sort();
-    // Al entrar, priorizar Final Ordinario (el examen que más se consulta) — el docente puede
-    // cambiar el filtro para ver los demás tipos (parciales, recuperatorios, etc).
-    const TIPO_DEFAULT='final_ord';
-    const inicial=(habsDoc||[]).filter(h=>h.tipo_examen===TIPO_DEFAULT);
-    el.innerHTML=`<div class="ph"><h3>🔓 Alumnos habilitados a rendir</h3></div>
-    <div class="card card-p">
+    W._docHabs=habs||[];
+    // Sus materias del semestre en curso + las anteriores que todavía tienen habilitados
+    const mats=new Map();
+    (asigs||[]).forEach(a=>mats.set(String(a.id),{id:String(a.id),materia:a.materia_nombre,carrera:a.carrera_nombre,anio:a.curso_anio,division:a.curso_division,periodo:a.periodo_nombre,periodo_id:a.periodo_id}));
+    W._docHabs.forEach(x=>{const id=String(x.asignacion_id||'');
+      if(!mats.has(id)) mats.set(id,id?{id,materia:x.materia_nombre,carrera:x.carrera_nombre,anio:x.anio,division:x.division,periodo:x.periodo_nombre,periodo_id:x.periodo_id}
+        :{id:'',materia:'Excepciones generales de Dirección',periodo_id:0});});
+    const lista=[...mats.values()].sort((a,b)=>(Number(b.periodo_id)||0)-(Number(a.periodo_id)||0)||String(a.materia).localeCompare(String(b.materia),'es')||String(a.carrera||'').localeCompare(String(b.carrera||''),'es'));
+    W._docMats=lista;
+    const campo='display:block;width:100%;padding:9px 12px;border:1.5px solid var(--bdr);border-radius:9px;font-size:13px;margin-top:3px';
+    const sel=(id,rotulo,fn,flex)=>`<label style="font-size:12px;font-weight:700;flex:${flex};min-width:130px">${rotulo}<select id="${id}" onchange="${fn}()" style="${campo}"></select></label>`;
+    el.innerHTML=titulo+`<div class="card card-p">
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-        <select id="docHab-tipo" onchange="filtrarDocHabilitados()" style="flex:2;min-width:200px;padding:8px 12px;border:1.5px solid var(--bdr);border-radius:9px;font-size:13px;font-weight:600">
-          <option value="${TIPO_DEFAULT}" selected>📜 Final Ordinario</option>
-          <option value="">Todos los exámenes</option>
-          <option value="parcial_recuperatorio">Parcial Recuperatorio</option>
-          <option value="final_recuperatorio">Final Recuperatorio</option>
-          <option value="complementario">Final Complementario</option>
-          <option value="extraordinario">Extraordinario ⚡</option>
-        </select>
-        <select id="docHab-mat" onchange="filtrarDocHabilitados()" style="flex:2;min-width:200px;padding:8px 12px;border:1.5px solid var(--bdr);border-radius:9px;font-size:13px">
-          <option value="">Todas mis materias</option>
-          ${materias.map(m=>`<option value="${m}">${m}</option>`).join('')}
-        </select>
-        <input id="docHabBus" placeholder="🔍 Buscar por alumno o CI..." oninput="filtrarDocHabilitados()" style="flex:2;min-width:200px;padding:8px 12px;border:1.5px solid var(--bdr);border-radius:9px;font-size:13px"/>
+        ${sel('docHab-sem','Semestre','docHabFiltrarMaterias','2 1 170px')}
+        ${sel('docHab-anio','Año','docHabFiltrarMaterias','1 1 130px')}
+        ${sel('docHab-sec','Sección','docHabFiltrarMaterias','1 1 130px')}
       </div>
-      <div style="font-size:11px;color:var(--t3);margin-bottom:8px" id="docHab-count">${inicial.length} registro${inicial.length!==1?'s':''}</div>
-      <div id="docHabLista">${renderDocHabilitados(inicial)}</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        ${sel('docHab-mat','Materia','docHabCambioMateria','3 1 260px')}
+        ${sel('docHab-tipo','Examen','filtrarDocHabilitados','1 1 180px')}
+      </div>
+      <div id="docHabLista"></div>
     </div>`;
+    const unicos=f=>[...new Set(lista.map(f).filter(x=>x!==''))];
+    const llenar=(id,todos,ops)=>document.getElementById(id).innerHTML=`<option value="">${todos}</option>`+ops.map(([val,txt])=>`<option value="${actaHabEsc(val)}">${actaHabEsc(txt)}</option>`).join('');
+    llenar('docHab-sem','Todos',unicos(m=>m.periodo||'').map(p=>[p,p]));
+    llenar('docHab-anio','Todos',unicos(m=>String(m.anio||'')).sort().map(x=>[x,x+'° año']));
+    llenar('docHab-sec','Todas',unicos(m=>m.division||'').sort().map(x=>[x,x==='U'?'Sección única':'Sección '+x]));
+    docHabFiltrarMaterias();
   }catch(e){
-    el.innerHTML=`<div class="ph"><h3>🔓 Alumnos habilitados a rendir</h3></div><div class="alert-err">❌ ${e.message}</div>`;
+    el.innerHTML=titulo+`<div class="alert-err">❌ ${actaHabEsc(e.message)}</div>`;
   }
 }
-function renderDocHabilitados(datos){
-  if(!datos||!datos.length) return '<div class="es" style="padding:20px">Sin alumnos habilitados por el momento</div>';
-  return datos.map(h=>{
-    const sec=h.division&&h.division!=='U'?' Sec. '+h.division:'';
-    const conPago=(h.motivo||'').toLowerCase().includes('pago de');
-    const materiaTxt=h.materia_nombre||(h.asignacion_id?'—':'Todas las materias (excepción general)');
-    return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--bdr)">
-      <div style="min-width:0;flex:1">
-        <div style="font-size:12px;font-weight:700;color:var(--txt)">${h.alumno_apellido||''}, ${h.alumno_nombre||''}</div>
-        <div style="font-size:11px;color:var(--t3)">CI: ${h.alumno_ci||'—'} · ${materiaTxt} · ${h.carrera_nombre||''}${h.anio?' '+h.anio+'°':''}${sec}</div>
-      </div>
-      <div style="text-align:right;flex-shrink:0">
-        <span class="bx ${conPago?'bg':'ba'}" style="font-size:10px">${_DOCHAB_TIPO_LBL[h.tipo_examen]||h.tipo_examen||'—'}</span>
-        <div style="font-size:10px;color:var(--t3);margin-top:2px">${(h.fecha||'').split('T')[0]||'—'}</div>
-      </div>
-    </div>`;
-  }).join('');
+// Semestre, año y sección acotan la lista de materias
+function docHabFiltrarMaterias(){
+  const sem=v('docHab-sem'), anio=v('docHab-anio'), sec=v('docHab-sec'), antes=v('docHab-mat');
+  const ms=(W._docMats||[]).filter(m=>(!sem||m.periodo===sem)&&(!anio||String(m.anio)===anio)&&(!sec||m.division===sec));
+  const el=document.getElementById('docHab-mat');
+  el.innerHTML=`<option value="-">${ms.length?'— Elegí tu materia —':'No tenés materias con esos filtros'}</option>`+ms.map(m=>
+    `<option value="${actaHabEsc(m.id)}">${actaHabEsc(m.materia)}${m.carrera?' · '+actaHabEsc(m.carrera)+' · '+actaHabCurso(m):''}${!sem&&m.periodo?' · '+actaHabEsc(m.periodo):''}</option>`).join('');
+  if(ms.some(m=>m.id===antes)) el.value=antes;
+  docHabCambioMateria();
+}
+const docHabDeMateria=()=>(W._docHabs||[]).filter(h=>String(h.asignacion_id||'')===v('docHab-mat'));
+function docHabCambioMateria(){
+  const habs=docHabDeMateria();
+  const tipos=Object.keys(ACTA_HAB_TIPOS).filter(t=>habs.some(h=>h.tipo_examen===t));
+  // si hay varios exámenes, se abre en el de fecha más reciente
+  const f=t=>habs.find(h=>h.tipo_examen===t)?.fecha_examen||'';
+  const pre=[...tipos].sort((a,b)=>f(b).localeCompare(f(a)))[0];
+  const el=document.getElementById('docHab-tipo');
+  el.innerHTML=tipos.length?tipos.map(t=>`<option value="${t}"${t===pre?' selected':''}>${ACTA_HAB_TIPOS[t]}</option>`).join(''):'<option value="">—</option>';
+  filtrarDocHabilitados();
 }
 function filtrarDocHabilitados(){
-  const tipo=document.getElementById('docHab-tipo')?.value||'';
-  const mat=document.getElementById('docHab-mat')?.value||'';
-  const bus=(document.getElementById('docHabBus')?.value||'').toLowerCase().trim();
-  const cont=document.getElementById('docHabLista');
-  const cnt=document.getElementById('docHab-count');
-  if(!cont) return;
-  const datos=(W._docHabs||[]).filter(h=>{
-    if(tipo && h.tipo_examen!==tipo) return false;
-    if(mat && (h.materia_nombre||'')!==mat) return false;
-    if(bus && !((h.alumno_apellido||'')+(h.alumno_nombre||'')+(h.alumno_ci||'')).toLowerCase().includes(bus)) return false;
-    return true;
-  });
-  cont.innerHTML=renderDocHabilitados(datos);
-  if(cnt) cnt.textContent=datos.length+' registro'+(datos.length!==1?'s':'');
+  const cont=document.getElementById('docHabLista'); if(!cont) return;
+  const vacio=t=>cont.innerHTML='<div class="es" style="padding:20px">'+t+'</div>';
+  if(v('docHab-mat')==='-') return vacio('Elegí una materia para ver los habilitados');
+  const m=new Map();
+  docHabDeMateria().filter(h=>h.tipo_examen===v('docHab-tipo')).forEach(h=>m.set(h.alumno_id,h));
+  if(!m.size) return vacio('Todavía no hay alumnos habilitados en esta materia');
+  const filas=[...m.values()].sort((a,b)=>(a.alumno_apellido||'').localeCompare(b.alumno_apellido||'','es')||(a.alumno_nombre||'').localeCompare(b.alumno_nombre||'','es'));
+  const fecha=filas[0].fecha_examen;
+  cont.innerHTML=`<div style="font-size:12px;color:var(--t2);margin-bottom:8px"><strong>${filas.length}</strong> habilitado${filas.length!==1?'s':''}${fecha?' · fecha del examen en el sistema: <strong>'+actaHabDMY(fecha)+'</strong>':''}</div>
+    <div class="tw"><table style="width:100%;border-collapse:collapse;font-size:12px">
+    <thead><tr><th style="padding:7px;text-align:center;width:40px">N°</th><th style="padding:7px;text-align:left">Alumno</th><th style="padding:7px;text-align:left">C.I.</th></tr></thead>
+    <tbody>${filas.map((a,i)=>`<tr style="border-bottom:1px solid var(--bdr)"><td style="padding:7px;text-align:center">${i+1}</td><td style="padding:7px;font-weight:600">${actaHabEsc(a.alumno_apellido)}, ${actaHabEsc(a.alumno_nombre)}</td><td style="padding:7px">${actaHabEsc(a.alumno_ci)||'—'}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
 // Copia un link al portapapeles y avisa (con el cartelito de la pantalla si existe, si no con un aviso)

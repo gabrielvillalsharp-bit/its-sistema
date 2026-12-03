@@ -9494,7 +9494,13 @@ app.get('/api/docente/habilitados', auth(['docente']), (req, res) => {
   if (!req.user.docenteId) return res.json([]);
   try {
     const rows = db.prepare(`
-      SELECT h.id, h.tipo_examen, h.fecha, h.motivo, h.asignacion_id,
+      SELECT h.id, h.tipo_examen, h.fecha, h.motivo, h.asignacion_id, h.alumno_id,
+        asig.periodo_id as periodo_id, pe.nombre as periodo_nombre,
+        -- la fecha del final recuperatorio no se muestra al docente (igual que en su lista de exámenes)
+        (SELECT e.fecha FROM examenes e WHERE e.asignacion_id=h.asignacion_id AND (
+            (h.tipo_examen IN ('final_ord','complementario','extraordinario') AND e.tipo=h.tipo_examen)
+            OR (h.tipo_examen='parcial_recuperatorio' AND e.tipo='Recuperatorio'))
+          ORDER BY e.fecha DESC LIMIT 1) as fecha_examen,
         al.nombre as alumno_nombre, al.apellido as alumno_apellido, al.ci as alumno_ci,
         COALESCE(ca.nombre, al_ca.nombre, al_carr.nombre) as carrera_nombre,
         COALESCE(cu.anio, al_cu.anio) as anio,
@@ -9502,6 +9508,7 @@ app.get('/api/docente/habilitados', auth(['docente']), (req, res) => {
         m.nombre as materia_nombre
       FROM habilitaciones_examen h
       LEFT JOIN asignaciones asig ON h.asignacion_id=asig.id
+      LEFT JOIN periodos pe ON asig.periodo_id=pe.id
       LEFT JOIN alumnos al ON h.alumno_id=al.id
       LEFT JOIN materias m ON asig.materia_id=m.id
       LEFT JOIN cursos cu ON asig.curso_id=cu.id

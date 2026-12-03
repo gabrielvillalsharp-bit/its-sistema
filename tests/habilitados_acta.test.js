@@ -50,3 +50,18 @@ describe('habilitados: datos para el acta de examen', () => {
     expect(filas.filter(x => x.alumno_id === 't_ac1').length).toBe(3);
   });
 });
+
+describe('habilitados: vista del docente (solo lectura)', () => {
+  const comoDocente = async (docenteId) => (await request(app).get('/api/docente/habilitados')
+    .set('Authorization', 'Bearer ' + jwt.sign({ id: 'u_x', rol: 'docente', docenteId, sede: 'pjc' }, 'secreto-de-pruebas'))).body;
+
+  it('ve solo los habilitados de sus materias, con la fecha del examen', async () => {
+    db.prepare("INSERT OR IGNORE INTO usuarios (id,nombre,apellido,email,password_hash,rol) VALUES ('u_dv','D','V','dv@its','x','docente')").run();
+    db.prepare("INSERT OR IGNORE INTO docentes (id,usuario_id) VALUES ('d_vista','u_dv')").run();
+    db.prepare("UPDATE asignaciones SET docente_id='d_vista' WHERE id=?").run(asig.id);
+    const mias = (await comoDocente('d_vista')).filter(f => f.alumno_id === 't_ac1');
+    expect(mias.length).toBe(3);
+    expect(mias.find(f => f.tipo_examen === 'parcial_recuperatorio').fecha_examen).toBe('2026-11-05');
+    expect(await comoDocente('d_otro')).toEqual([]);
+  });
+});
