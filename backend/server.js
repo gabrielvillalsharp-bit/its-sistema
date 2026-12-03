@@ -3966,7 +3966,9 @@ function aplicarCambioDeCarrera(alumnoId, usuarioId, antes) {
     }
   }
   resumen.matricula = reasignarMatriculaPorCarrera(alumnoId, usuarioId, 'cambio de carrera');
-  resumen.notas_vacias_quitadas = quitarPlanillasVacias(alumnoId, "COALESCE(curso_id,'') != ?", [al.curso_id || '']);
+  const quitadas = quitarPlanillasVacias(alumnoId, "COALESCE(curso_id,'') != ?", [al.curso_id || '']);
+  resumen.notas_vacias_quitadas = quitadas.length;
+  resumen.asignaciones_quitadas = quitadas;
   resumen.notas_creadas = al.curso_id ? crearNotasPendientes(alumnoId, al.curso_id) : 0;
   try {
     const ced = String(al.ci || '').replace(/\D/g, '');
@@ -3977,18 +3979,20 @@ function aplicarCambioDeCarrera(alumnoId, usuarioId, antes) {
   return resumen;
 }
 // Quita las planillas de notas VACÍAS de un alumno en las asignaciones que cumplan `filtroAsignaciones` (SQL sobre `asignaciones`, con `params`).
-// Vacía = Pendiente, sin ninguna nota ni puntos de dirección, sin asistencia y sin habilitaciones de examen. Lo que tiene algo se conserva.
-// Con `soloContar` no borra: devuelve cuántas quitaría. Devuelve cuántas quitó.
+// Vacía = Pendiente, sin ninguna nota ni puntos de dirección, sin marca de Ausente, sin asistencia y sin habilitaciones de examen.
+// Lo que tiene algo se conserva. Devuelve la lista de `asignacion_id` de las planillas quitadas (para dejarla en la auditoría);
+// con `soloContar` no borra nada y devuelve las que quitaría.
 function quitarPlanillasVacias(alumnoId, filtroAsignaciones, params, soloContar = false) {
   const cols = db.prepare("SELECT name FROM pragma_table_info('notas')").all().map(c => c.name);
-  const vacias = ['tp1', 'tp2', 'tp3', 'tp4', 'tp5', 'tp_total', 'parcial', 'parcial_recuperatorio', 'final_ord', 'final_recuperatorio', 'complementario', 'extraordinario', 'puntaje_total', 'nota_final'].filter(c => cols.includes(c)).map(c => `${c} IS NULL`);
+  const vacias = ['tp1', 'tp2', 'tp3', 'tp4', 'tp5', 'tp_total', 'parcial', 'parcial_recuperatorio', 'parcial_efectivo', 'final_ord', 'final_recuperatorio', 'complementario', 'final_efectivo', 'extraordinario', 'puntaje_total', 'nota_final'].filter(c => cols.includes(c)).map(c => `${c} IS NULL`);
   if (cols.includes('director_pts')) vacias.push('(director_pts IS NULL OR director_pts=0)');
-  const donde = `WHERE alumno_id=? AND estado='Pendiente' AND ${vacias.join(' AND ')}
+  if (cols.includes('ausente')) vacias.push('(ausente IS NULL OR ausente=0)');
+  const filas = db.prepare(`SELECT id, asignacion_id FROM notas WHERE alumno_id=? AND estado='Pendiente' AND ${vacias.join(' AND ')}
     AND NOT EXISTS (SELECT 1 FROM asistencia s WHERE s.alumno_id=notas.alumno_id AND s.asignacion_id=notas.asignacion_id)
     AND NOT EXISTS (SELECT 1 FROM habilitaciones_examen h WHERE h.alumno_id=notas.alumno_id AND h.asignacion_id=notas.asignacion_id)
-    AND asignacion_id IN (SELECT id FROM asignaciones WHERE ${filtroAsignaciones})`;
-  if (soloContar) return db.prepare(`SELECT COUNT(*) n FROM notas ${donde}`).get(alumnoId, ...params).n;
-  return db.prepare(`DELETE FROM notas ${donde}`).run(alumnoId, ...params).changes;
+    AND asignacion_id IN (SELECT id FROM asignaciones WHERE ${filtroAsignaciones})`).all(alumnoId, ...params);
+  if (!soloContar) { const borrar = db.prepare('DELETE FROM notas WHERE id=?'); filas.forEach(f => borrar.run(f.id)); }
+  return filas.map(f => f.asignacion_id);
 }
 // Cuando un alumno cambia de curso DENTRO de la misma carrera (p. ej. de 1.° B a 2.°) se quitan las planillas vacías del curso que deja.
 // Antes quedaban: el alumno seguía figurando en las materias del curso anterior (exámenes, listas, calendario de recuperatorios) y el cambio
@@ -3996,12 +4000,30 @@ function quitarPlanillasVacias(alumnoId, filtroAsignaciones, params, soloContar 
 // Solo toca el curso que deja, no los demás. Queda en la auditoría como CAMBIO_CURSO. `cursoAnteriorId` = curso que tenía antes del cambio.
 // Devuelve el resumen o null si no cambió de curso. (El cambio de carrera lo resuelve aplicarCambioDeCarrera.)
 function aplicarCambioDeCurso(alumnoId, usuarioId, cursoAnteriorId) {
-  const al = db.prepare('SELECT curso_id FROM alumnos WHERE id=?').get(alumnoId);
+  const al = db.prepare('SELECT carrera_id, curso_id FROM alumnos WHERE id=?').get(alumnoId);
   if (!al || !al.curso_id || !cursoAnteriorId || al.curso_id === cursoAnteriorId) return null;
   const resumen = { curso_anterior: cursoAnteriorId, curso_nuevo: al.curso_id };
-  resumen.notas_vacias_quitadas = quitarPlanillasVacias(alumnoId, 'curso_id=?', [cursoAnteriorId]);
+  const cu = db.prepare('SELECT carrera_id FROM cursos WHERE id=?').get(al.curso_id);
+  if (!cu || cu.carrera_id !== al.carrera_id) {
+    // El curso nuevo no es de la carrera del alumno: la ficha quedó inconsistente. No se borra nada (no se sabe cuál es el dato correcto), solo queda el rastro.
+    resumen.notas_vacias_quitadas = 0;
+    resumen.omitido = 'el curso nuevo no pertenece a la carrera del alumno';
+  } else {
+    const quitadas = quitarPlanillasVacias(alumnoId, 'curso_id=?', [cursoAnteriorId]);
+    resumen.notas_vacias_quitadas = quitadas.length;
+    resumen.asignaciones_quitadas = quitadas;
+  }
   audit(usuarioId, 'CAMBIO_CURSO', 'alumnos', alumnoId, resumen);
   return resumen;
+}
+// Después de cambiar la carrera y/o el curso de un alumno, por cualquier camino (ficha, «mover», importaciones de Excel): limpia lo que
+// dependía de la ubicación anterior. `antes` = { carrera_id, curso_id } que tenía antes. Devuelve { cambioCarrera, cambioCurso } (null si no hubo).
+function aplicarCambioDeUbicacion(alumnoId, usuarioId, antes) {
+  const al = db.prepare('SELECT carrera_id, curso_id FROM alumnos WHERE id=?').get(alumnoId);
+  if (!al) return { cambioCarrera: null, cambioCurso: null };
+  const cambioCarrera = (al.carrera_id && al.carrera_id !== antes.carrera_id) ? aplicarCambioDeCarrera(alumnoId, usuarioId, antes) : null;
+  const cambioCurso = (!cambioCarrera && al.curso_id && antes.curso_id && al.curso_id !== antes.curso_id) ? aplicarCambioDeCurso(alumnoId, usuarioId, antes.curso_id) : null;
+  return { cambioCarrera, cambioCurso };
 }
 app.put('/api/alumnos/:id', auth(ADM), (req, res) => {
   const { nombre, apellido, ci, telefono, direccion, estado, carrera_id, curso_id, usuario_id } = req.body;
@@ -4024,10 +4046,9 @@ app.put('/api/alumnos/:id', auth(ADM), (req, res) => {
     curso_id   !== undefined ? (curso_id||null) : actual.curso_id,
     req.params.id
   );
-  // Si pasó a otra carrera: matrícula, curso y planillas de la carrera nueva (ver aplicarCambioDeCarrera)
-  const cambioCarrera = (carrera_id && carrera_id !== actual.carrera_id) ? aplicarCambioDeCarrera(req.params.id, req.user.id, { carrera_id: actual.carrera_id, curso_id: actual.curso_id }) : null;
-  // Si cambió de curso dentro de la misma carrera: se quitan las planillas vacías del curso que deja (ver aplicarCambioDeCurso)
-  const cambioCurso = (!cambioCarrera && curso_id !== undefined && actual.curso_id && (curso_id || null) !== actual.curso_id) ? aplicarCambioDeCurso(req.params.id, req.user.id, actual.curso_id) : null;
+  // Si pasó a otra carrera: matrícula, curso y planillas de la carrera nueva (aplicarCambioDeCarrera). Si cambió de curso dentro de la misma
+  // carrera: se quitan las planillas vacías del curso que deja (aplicarCambioDeCurso).
+  const { cambioCarrera, cambioCurso } = aplicarCambioDeUbicacion(req.params.id, req.user.id, { carrera_id: actual.carrera_id, curso_id: actual.curso_id });
   // Al asignar o cambiar el curso, crear las planillas de notas que falten (período activo y semestre en curso).
   // Antes no se creaban: el alumno quedaba con materias sin planilla y con notas/asistencia en blanco.
   const cursoFinalAl = db.prepare('SELECT curso_id FROM alumnos WHERE id=?').get(req.params.id)?.curso_id || null;
@@ -4391,6 +4412,8 @@ app.post('/api/alumnos/importar', auth(ADM), upload.single('archivo'), async (re
 
           if (existente) {
             db.prepare('UPDATE alumnos SET carrera_id=?,curso_id=?,nombre=?,apellido=? WHERE ci=?').run(carrera_id, curso_id||null, nombre, apellido, ciRaw);
+            // Si la importación lo cambió de carrera o de curso: se quitan las planillas vacías de donde estaba y queda en la auditoría
+            aplicarCambioDeUbicacion(existente.id, req.user.id, { carrera_id: existente.carrera_id, curso_id: existente.curso_id });
             // Crear notas faltantes para el curso asignado
             if (curso_id) {
               const periodo = db.prepare('SELECT id FROM periodos WHERE activo=1').get();
@@ -6060,8 +6083,9 @@ app.post('/api/examenes/crear-recuperatorios-parciales', auth(ADM), (req, res) =
 // sin la regla de "un día sí, un día no". Único límite por alumno: no rinde 2 exámenes el mismo día. Un docente
 // tampoco tiene 2 a la misma hora el mismo día (la clase unificada es un solo examen). Lo que no entre en el rango
 // vuelve en `sin_fecha`: jamás se corre fuera de él. El cálculo está en backend/calendario_recuperatorios.js.
-// Solo se programan las materias del período que tienen Final Ordinario cargado (Electricidad e Introducción a la
-// Enfermería no tienen final ordinario, así que tampoco recuperatorio). Período: ?periodo_id=; si no, el semestre en curso.
+// Solo se programan las materias del período que tienen Final Ordinario cargado: las que todavía no lo tienen (según el
+// respaldo del 26/11: las 6 materias de la carrera Electricidad 2.°, que aún no se cargaron, y la materia Introducción a la
+// Enfermería de Enfermería 1.°) salen en `sin_final_ordinario`. Período: ?periodo_id=; si no, el semestre en curso.
 // La fecha se publica para todos los alumnos Activos del curso; el pago/habilitación sigue siendo requisito aparte
 // para que el docente pueda cargar la nota de cada alumno.
 // Lo usan el botón «Generar Recuperatorios Finales» (vista previa + confirmar) y la migración mig_recup_finales_2s_2026.
@@ -7949,9 +7973,8 @@ app.put('/api/alumnos/:id/asignar', auth(ADM), (req, res) => {
       });
     }
   }
-  const cambioCarrera = (carrera_id && carrera_id !== anterior.carrera_id) ? aplicarCambioDeCarrera(al.id, req.user.id, anterior) : null;
-  // Mismo curso → otro curso de la misma carrera: se quitan las planillas vacías del curso que deja (ver aplicarCambioDeCurso)
-  const cambioCurso = (!cambioCarrera && curso_id && anterior.curso_id && curso_id !== anterior.curso_id) ? aplicarCambioDeCurso(al.id, req.user.id, anterior.curso_id) : null;
+  // Otra carrera: aplicarCambioDeCarrera. Otro curso de la misma carrera: se quitan las planillas vacías del curso que deja (aplicarCambioDeCurso)
+  const { cambioCarrera, cambioCurso } = aplicarCambioDeUbicacion(al.id, req.user.id, anterior);
   const nuevaCarr = carrera_id ? db.prepare('SELECT nombre FROM carreras WHERE id=?').get(carrera_id) : null;
   const nuevoCurso = curso_id ? db.prepare('SELECT anio,division FROM cursos WHERE id=?').get(curso_id) : null;
   audit(req.user.id, 'ASIGNAR', 'alumnos', req.params.id, {
@@ -7995,17 +8018,20 @@ function regularizarAlumnos(aplicar, usuarioId) {
         out.matriculas.push(fila);
       }
       if (a.carrera_id) {
-        const n = quitarPlanillasVacias(a.id, otraCarrera, [a.carrera_id], true);
-        if (n) {
-          if (aplicar) audit(usuarioId, 'REGULARIZACION_PLANILLAS', 'alumnos', a.id, { carrera: a.carrera_id, planillas_vacias_quitadas: quitarPlanillasVacias(a.id, otraCarrera, [a.carrera_id]) });
-          out.planillas_otra_carrera.push({ ...base(a), planillas_vacias: n });
+        const candidatas = quitarPlanillasVacias(a.id, otraCarrera, [a.carrera_id], true);
+        if (candidatas.length) {
+          if (aplicar) {
+            const quitadas = quitarPlanillasVacias(a.id, otraCarrera, [a.carrera_id]);
+            audit(usuarioId, 'REGULARIZACION_PLANILLAS', 'alumnos', a.id, { carrera: a.carrera_id, planillas_vacias_quitadas: quitadas.length, asignaciones_quitadas: quitadas });
+          }
+          out.planillas_otra_carrera.push({ ...base(a), planillas_vacias: candidatas.length });
         }
       }
       if (a.curso_id && a.carrera_id) {
         db.prepare(`SELECT DISTINCT x.curso_id FROM notas n JOIN asignaciones x ON x.id=n.asignacion_id JOIN cursos cu ON cu.id=x.curso_id
           WHERE n.alumno_id=? AND x.curso_id != ? AND cu.carrera_id=?`).all(a.id, a.curso_id, a.carrera_id).forEach(({ curso_id }) => {
-          const n = quitarPlanillasVacias(a.id, 'curso_id=?', [curso_id], true);
-          if (n) out.revisar_curso.push({ ...base(a), curso_ficha: a.curso_id, curso_planillas: curso_id, planillas_vacias: n });
+          const vacias = quitarPlanillasVacias(a.id, 'curso_id=?', [curso_id], true);
+          if (vacias.length) out.revisar_curso.push({ ...base(a), curso_ficha: a.curso_id, curso_planillas: curso_id, planillas_vacias: vacias.length });
         });
       }
       if (a.estado === 'Activo' && !a.curso_id) out.sin_curso.push({ ...base(a), ci: a.ci || null });
@@ -8469,6 +8495,8 @@ app.post('/api/pagos/importar-planilla-confirmada', auth(ADM), (req, res) => {
               const cN = curso_id || al.curso_id;
               if (al.carrera_id !== carrera_id || al.curso_id !== cN) {
                 stmtUpdAl.run(carrera_id, cN, al.id);
+                // Se quitan las planillas vacías de donde estaba y queda en la auditoría (carrera o curso)
+                aplicarCambioDeUbicacion(al.id, req.user.id, { carrera_id: al.carrera_id, curso_id: al.curso_id });
                 if (cN && cN !== al.curso_id) stmtAsigs.all(cN, periodo?.id||null).forEach(a => { try { stmtInsNota.run('n_'+Date.now()+'_'+Math.random().toString(36).slice(2,5), al.id, a.id, 'Pendiente'); } catch {} });
                 results.alumnos_actualizados++;
               }
@@ -8613,6 +8641,8 @@ app.post('/api/pagos/importar-planilla', auth(ADM), upload.single('archivo'), as
             const cursoNuevo = curso_id || al.curso_id;
             if (al.carrera_id !== carrera_id || al.curso_id !== cursoNuevo) {
               stmtUpdateAl.run(carrera_id, cursoNuevo, al.id);
+              // Se quitan las planillas vacías de donde estaba y queda en la auditoría (carrera o curso)
+              aplicarCambioDeUbicacion(al.id, req.user.id, { carrera_id: al.carrera_id, curso_id: al.curso_id });
               if (cursoNuevo && cursoNuevo !== al.curso_id) {
                 stmtAsigs.all(cursoNuevo, periodo?.id||null).forEach(asig => {
                   try { stmtInsertNota.run('n_'+Date.now()+'_'+Math.random().toString(36).slice(2,5), al.id, asig.id, 'Pendiente'); } catch {}
@@ -9304,17 +9334,33 @@ app.get('/api/admin/habilitados', auth(ADM), (req, res) => {
   if (division)      { where += ' AND COALESCE(cu.division, al_cu.division)=?'; params.push(division); }
   if (asignacion_id) { where += ' AND h.asignacion_id=?'; params.push(asignacion_id); }
   try {
+    // fecha_examen = la fecha cargada en el sistema para ese examen (el acta la propone y el director puede cambiarla).
+    // El Parcial Recuperatorio se habilita como 'parcial_recuperatorio' pero el examen se guarda como 'Recuperatorio'.
     const rows = db.prepare(`
-      SELECT h.id, h.tipo_examen, h.fecha, h.motivo, h.asignacion_id,
+      SELECT h.id, h.tipo_examen, h.fecha, h.motivo, h.asignacion_id, h.alumno_id,
         al.nombre as alumno_nombre, al.apellido as alumno_apellido, al.ci as alumno_ci,
         COALESCE(ca.nombre, al_ca.nombre, al_carr.nombre) as carrera_nombre,
         COALESCE(cu.anio, al_cu.anio) as anio,
         COALESCE(cu.division, al_cu.division) as division,
         m.nombre as materia_nombre,
+        asig.periodo_id as periodo_id, pe.nombre as periodo_nombre,
+        udoc.nombre as docente_nombre, udoc.apellido as docente_apellido,
+        (SELECT e.fecha FROM examenes e WHERE e.asignacion_id=h.asignacion_id AND (
+            e.tipo=h.tipo_examen
+            OR (h.tipo_examen='parcial_recuperatorio' AND e.tipo='Recuperatorio')
+            OR (h.tipo_examen='parcial' AND e.tipo='Parcial')
+            OR (h.tipo_examen='final_ord' AND e.tipo IN ('final_ordinario','Final'))
+            OR (h.tipo_examen='final_recuperatorio' AND e.tipo='Final Recuperatorio')
+            OR (h.tipo_examen='complementario' AND e.tipo='Complementario')
+            OR (h.tipo_examen='extraordinario' AND e.tipo='Extraordinario'))
+          ORDER BY e.fecha DESC LIMIT 1) as fecha_examen,
         uh.nombre as habilitado_por_nombre, uh.apellido as habilitado_por_apellido
       FROM habilitaciones_examen h
       LEFT JOIN alumnos al ON h.alumno_id=al.id
       LEFT JOIN asignaciones asig ON h.asignacion_id=asig.id
+      LEFT JOIN periodos pe ON asig.periodo_id=pe.id
+      LEFT JOIN docentes doc ON asig.docente_id=doc.id
+      LEFT JOIN usuarios udoc ON doc.usuario_id=udoc.id
       LEFT JOIN materias m ON asig.materia_id=m.id
       LEFT JOIN cursos cu ON asig.curso_id=cu.id
       LEFT JOIN carreras ca ON cu.carrera_id=ca.id

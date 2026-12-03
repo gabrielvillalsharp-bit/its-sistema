@@ -13996,61 +13996,156 @@ function filtrarHabsGA(){
   if(tabla) tabla.innerHTML=renderHabsGA(d);
   if(cnt) cnt.textContent=d.length+' registros';
 }
-async function imprimirHabsGA(){
-  const HAB_LABELS={parcial_recuperatorio:'Parcial Recuperatorio',final_ord:'Final Ordinario',final_recuperatorio:'Final Recuperatorio',complementario:'Final Complementario',extraordinario:'Final Extraordinario'};
-  const d=getHabsGAFiltrados();
-  if(!d.length){toast('No hay habilitaciones para los filtros seleccionados','err');return;}
-  const carr=v('habsGA-carr')||'';
-  const anio=v('habsGA-anio')||'';
-  const sec=v('habsGA-sec')||'';
-  const mat=v('habsGA-mat')||'';
-  const examen=v('habsGA-examen')||'';
-  const examenLabel=HAB_LABELS[examen]||'Examen';
-  let titulo='Lista de habilitación '+examenLabel;
-  if(mat) titulo+=' de '+mat;
-  const fdesde=v('habsGA-fdesde')||'';
-  const fhasta=v('habsGA-fhasta')||'';
-  const subFiltros=[];
-  if(carr) subFiltros.push(carr);
-  if(anio) subFiltros.push(anio+'° año');
-  if(sec) subFiltros.push('Sección '+sec);
-  if(fdesde||fhasta) subFiltros.push('Del '+(fdesde||'—')+' al '+(fhasta||'—'));
-  const inst=me.institucion_nombre||'Instituto Técnico Superior Santísima Trinidad';
-  let logoSrc='';
-  try{const lr=await api('GET','/api/logo');if(lr&&lr.logo)logoSrc=lr.logo;}catch(e){}
-  const logoHtml=logoSrc?`<img src="${logoSrc}" style="height:60px;width:auto;object-fit:contain" alt="Logo">`:'';
-  const w=window.open('','_blank');
-  w.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${titulo}</title>
-  <style>body{font-family:Arial,sans-serif;padding:30px;color:#1a202c;max-width:900px;margin:0 auto}
-  .header{display:flex;align-items:center;gap:16px;border-bottom:3px solid #166534;padding-bottom:12px;margin-bottom:16px}
-  .header-text h2{margin:0 0 2px;font-size:15px;color:#166534;font-weight:800}
-  .header-text p{margin:0;font-size:10.5px;color:#6b7280}
-  h1{color:#166534;font-size:19px;margin:0 0 4px}
-  .sub{color:#718096;font-size:12px;margin:4px 0 18px}
-  table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}
-  th{background:#f0fdf4;color:#166534;padding:7px 10px;border:1px solid #bbf7d0;text-align:left}
-  td{padding:6px 10px;border:1px solid #e2e8f0}
-  tr:nth-child(even) td{background:#fafafa}
-  @media print{button{display:none}}</style></head><body>
+// ── ACTA DE EXAMEN — ALUMNOS HABILITADOS (Gestión de Alumnos → Habilitados → Imprimir PDF) ──
+// Se elige carrera, examen y materia. La fecha viene propuesta con la cargada en el sistema, pero se puede cambiar
+// (la Dirección adelanta o atrasa exámenes): el cambio solo afecta al acta impresa, no al calendario.
+// El acta lleva a TODOS los habilitados de esa materia y examen (la búsqueda y los demás filtros de la pantalla no recortan la lista).
+const ACTA_HAB_TIPOS={parcial_recuperatorio:'Parcial Recuperatorio',final_ord:'Final Ordinario',final_recuperatorio:'Final Recuperatorio',complementario:'Final Complementario',extraordinario:'Final Extraordinario'};
+const actaHabEsc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const actaHabDMY=f=>f?String(f).slice(0,10).split('-').reverse().join('/'):'';
+const actaHabCurso=g=>(g.anio?g.anio+'° año':'')+(g.division&&g.division!=='U'?' — Sección '+g.division:'');
+const actaHabBase=()=>(W._habsGA||[]).filter(h=>h.asignacion_id&&h.materia_nombre&&h.carrera_nombre);
+
+// Una opción por asignación (materia + curso + período) con habilitados para la carrera y el examen elegidos
+function actaHabGrupos(carrera,tipo){
+  const m=new Map();
+  actaHabBase().filter(h=>h.carrera_nombre===carrera&&h.tipo_examen===tipo).forEach(h=>{
+    let g=m.get(h.asignacion_id);
+    if(!g){ g={...h,alumnos:new Map()}; m.set(h.asignacion_id,g); }
+    g.alumnos.set(h.alumno_id||h.alumno_ci,h);
+  });
+  return [...m.values()].sort((a,b)=>(Number(b.periodo_id)||0)-(Number(a.periodo_id)||0)||(a.anio||0)-(b.anio||0)
+    ||a.materia_nombre.localeCompare(b.materia_nombre,'es')||String(a.division||'').localeCompare(String(b.division||'')));
+}
+
+function imprimirHabsGA(){
+  const base=actaHabBase();
+  if(!base.length){toast('No hay alumnos habilitados con materia asignada','err');return;}
+  const carreras=[...new Set(base.map(h=>h.carrera_nombre))].sort((a,b)=>a.localeCompare(b,'es'));
+  const sel=v('habsGA-carr');
+  const campo='display:block;width:100%;padding:8px 10px;border:1px solid var(--bdr);border-radius:8px;font-size:13px;margin:3px 0 10px';
+  modal(`<h4>🖨 Acta de examen — alumnos habilitados</h4>
+    <label style="font-size:12px;font-weight:700">Carrera
+      <select id="actaHab-carr" onchange="actaHabCambioCarrera()" style="${campo}">
+        <option value="">— Elegí la carrera —</option>
+        ${carreras.map(c=>`<option value="${actaHabEsc(c)}"${c===sel?' selected':''}>${actaHabEsc(c)}</option>`).join('')}
+      </select></label>
+    <label style="font-size:12px;font-weight:700">Examen
+      <select id="actaHab-tipo" onchange="actaHabCambioTipo()" style="${campo}"></select></label>
+    <label style="font-size:12px;font-weight:700">Materia
+      <select id="actaHab-asig" onchange="actaHabCambioMateria()" style="${campo}"></select></label>
+    <label style="font-size:12px;font-weight:700">Fecha del examen
+      <input type="date" id="actaHab-fecha" style="${campo}"/></label>
+    <p id="actaHab-nota" style="font-size:11.5px;color:var(--t2);margin:-4px 0 12px;line-height:1.5"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button class="bs" onclick="cm()">Cancelar</button>
+      <button class="bn" onclick="actaHabImprimir()">🖨 Imprimir acta</button>
+    </div>`);
+  actaHabCambioCarrera();
+}
+
+function actaHabCambioCarrera(){
+  const carr=v('actaHab-carr'), el=document.getElementById('actaHab-tipo');
+  const tipos=Object.keys(ACTA_HAB_TIPOS).filter(t=>actaHabBase().some(h=>h.carrera_nombre===carr&&h.tipo_examen===t));
+  const pre=tipos.includes(v('habsGA-examen'))?v('habsGA-examen'):(tipos.length===1?tipos[0]:'');
+  el.innerHTML='<option value="">— Elegí el examen —</option>'+tipos.map(t=>`<option value="${t}"${t===pre?' selected':''}>${ACTA_HAB_TIPOS[t]}</option>`).join('');
+  actaHabCambioTipo();
+}
+
+function actaHabCambioTipo(){
+  const grupos=actaHabGrupos(v('actaHab-carr'),v('actaHab-tipo'));
+  const mat=v('habsGA-mat'), anio=v('habsGA-anio'), sec=v('habsGA-sec');
+  const pre=mat?grupos.find(g=>g.materia_nombre===mat&&(!anio||String(g.anio)===anio)&&(!sec||g.division===sec)):null;
+  document.getElementById('actaHab-asig').innerHTML='<option value="">— Elegí la materia —</option>'+grupos.map(g=>
+    `<option value="${actaHabEsc(g.asignacion_id)}"${pre&&g.asignacion_id===pre.asignacion_id?' selected':''}>${actaHabEsc(g.materia_nombre)} · ${actaHabCurso(g)} · ${g.alumnos.size} habilitado${g.alumnos.size!==1?'s':''}${g.periodo_nombre?' · '+actaHabEsc(g.periodo_nombre):''}</option>`).join('');
+  actaHabCambioMateria();
+}
+
+function actaHabGrupoElegido(){
+  return actaHabGrupos(v('actaHab-carr'),v('actaHab-tipo')).find(g=>String(g.asignacion_id)===v('actaHab-asig'));
+}
+
+// Al elegir la materia se propone la fecha del sistema (si la tiene)
+function actaHabCambioMateria(){
+  const g=actaHabGrupoElegido();
+  const f=g&&g.fecha_examen?String(g.fecha_examen).slice(0,10):'';
+  document.getElementById('actaHab-fecha').value=f;
+  document.getElementById('actaHab-nota').textContent=!g?''
+    :f?`Fecha cargada en el sistema: ${actaHabDMY(f)}. Si se adelantó o se atrasó, cambiala acá: solo afecta a esta acta, no al calendario.`
+      :'Este examen no tiene fecha cargada en el sistema: escribila.';
+}
+
+async function actaHabImprimir(){
+  const g=actaHabGrupoElegido(), tipo=v('actaHab-tipo'), fecha=v('actaHab-fecha');
+  if(!v('actaHab-carr')) return toast('Elegí la carrera','warn');
+  if(!tipo) return toast('Elegí el examen','warn');
+  if(!g) return toast('Elegí la materia','warn');
+  if(!fecha) return toast('Poné la fecha del examen','warn');
+  const w=window.open('','_blank'); // se abre antes de esperar datos para que el navegador no lo bloquee
+  if(!w) return toast('El navegador bloqueó la ventana. Permití las ventanas emergentes.','err');
+  const inst=await api('GET','/api/institucion').catch(()=>({}))||{};
+  const alumnos=[...g.alumnos.values()].sort((a,b)=>(a.alumno_apellido||'').localeCompare(b.alumno_apellido||'','es')||(a.alumno_nombre||'').localeCompare(b.alumno_nombre||'','es'));
+  const docente=[g.docente_nombre,g.docente_apellido].filter(Boolean).join(' ');
+  const nombreInst=inst.nombre||'Instituto Técnico Superior Santísima Trinidad';
+  w.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
+  <title>Acta ${actaHabEsc(ACTA_HAB_TIPOS[tipo])} — ${actaHabEsc(g.materia_nombre)} — ${actaHabDMY(fecha)}</title>
+  <style>
+    :root{--verde:#0b3d2e;--oro:#b08d3c;--tinta:#1c2321;--suave:#6b7570;--linea:#d9ddd8}
+    *{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    body{font-family:'Segoe UI',Calibri,Arial,sans-serif;color:var(--tinta);margin:0 auto;padding:22px;max-width:800px;font-size:11.5px}
+    .serif,.titulo,.inst{font-family:Cambria,Georgia,'Times New Roman',serif}
+    .header{display:flex;align-items:center;gap:18px;padding-bottom:12px;border-bottom:3px solid var(--verde);box-shadow:0 3px 0 -1px #fff,0 4px 0 -1px var(--oro)}
+    .header img{height:72px;width:72px;object-fit:contain}
+    .inst{font-size:18px;font-weight:700;color:var(--verde);letter-spacing:.4px;text-transform:uppercase}
+    .reso{font-size:9.5px;color:var(--suave);letter-spacing:1.6px;margin-top:4px}
+    .titulo{text-align:center;margin:20px 0 14px;font-size:19px;font-weight:700;color:var(--verde);letter-spacing:3px}
+    .titulo small{display:block;font-size:10px;color:var(--oro);letter-spacing:4px;margin-top:5px;font-weight:700}
+    .datos{display:grid;grid-template-columns:3fr 2fr;border:1px solid var(--linea);border-top:2px solid var(--oro);background:#fbfaf6;margin-bottom:14px}
+    .datos div{padding:7px 12px;border-bottom:1px solid var(--linea)}
+    .datos span{display:block;font-size:8.5px;letter-spacing:1.5px;text-transform:uppercase;color:var(--suave);margin-bottom:2px}
+    .datos strong{font-size:12.5px}
+    table{width:100%;border-collapse:collapse}
+    thead{display:table-header-group}tr{page-break-inside:avoid}
+    th{background:var(--verde);color:#fff;font-size:9px;letter-spacing:1.4px;padding:9px 8px;text-align:left;border-bottom:2px solid var(--oro)}
+    td{padding:4px 8px;height:33px;border-bottom:1px solid var(--linea)}
+    tbody tr:nth-child(even) td{background:#f5f7f4}
+    .centro{text-align:center}td.num{color:var(--oro);font-weight:700;text-align:center}
+    td.firma{border-left:1px solid var(--linea);vertical-align:bottom;padding:0 14px 7px}
+    td.firma i{display:block;border-bottom:1px dotted #8b948f}
+    .total{margin-top:10px;text-align:right;color:var(--suave);font-size:11px}.total strong{color:var(--verde);font-size:13px}
+    .firmas{display:flex;justify-content:space-around;margin-top:62px;text-align:center;page-break-inside:avoid}
+    .firma-box{width:230px;border-top:1px solid var(--tinta);padding-top:6px;font-weight:700;font-size:11px}
+    .firma-box small{display:block;font-weight:400;color:var(--suave);font-size:9px;letter-spacing:1px;margin-top:2px}
+    .boton{text-align:center;margin-top:22px}
+    @page{size:A4;margin:12mm 12mm 14mm;@bottom-right{content:"Página " counter(page) " de " counter(pages);font-size:8pt;color:#6b7570}}
+    @media print{body{padding:0;max-width:none}.boton{display:none}}
+  </style></head><body>
   <div class="header">
-    ${logoHtml}
-    <div class="header-text"><h2>${inst}</h2><p>Dirección Académica · Sistema de Gestión Institucional</p></div>
+    ${inst.logo_base64?`<img src="${actaHabEsc(inst.logo_base64)}" alt="Logo"/>`:''}
+    <div><div class="inst">${actaHabEsc(nombreInst)}</div><div class="reso">RESOLUCIÓN DGUISITS N° 452/2024</div></div>
   </div>
-  <h1>✅ ${titulo}</h1>
-  <p class="sub">${subFiltros.length?subFiltros.join(' — ')+' — ':''}${d.length} alumno${d.length!==1?'s':''} habilitado${d.length!==1?'s':''} — Generado el ${new Date().toLocaleDateString('es-PY')}</p>
-  <table><thead><tr><th>#</th><th>Alumno</th><th>CI</th><th>Carrera / Año / Sec.</th>${mat?'':'<th>Materia</th>'}<th>Tipo</th><th>Fecha</th></tr></thead><tbody>
-  ${d.map((h,i)=>{
-    const conPago=(h.motivo||'').toLowerCase().includes('pago de');
-    const secTxt=h.division&&h.division!=='U'?' Sec. '+h.division:'';
-    return `<tr><td>${i+1}</td><td>${h.alumno_apellido||''}, ${h.alumno_nombre||''}</td><td>${h.alumno_ci||'—'}</td><td>${h.carrera_nombre||'—'} ${h.anio?h.anio+'° año':''}${secTxt}</td>${mat?'':'<td>'+(h.materia_nombre||'—')+'</td>'}<td>${conPago?'💳 Con pago':'🔓 Sin pago'}</td><td>${(h.fecha||'').split('T')[0]||'—'}</td></tr>`;
-  }).join('')}
-  </tbody></table>
-  <div style="margin-top:30px;padding-top:15px;border-top:1px solid #e2e8f0;font-size:11px;color:#718096;text-align:center">
-    ${inst} — ${titulo}
+  <div class="titulo">ACTA DE EXAMEN<small>ALUMNOS HABILITADOS</small></div>
+  <div class="datos">
+    <div><span>Materia</span><strong>${actaHabEsc(g.materia_nombre)}</strong></div>
+    <div><span>Fecha</span><strong>${actaHabDMY(fecha)}</strong></div>
+    <div><span>Carrera</span><strong>${actaHabEsc(g.carrera_nombre)}</strong></div>
+    <div><span>Curso</span><strong>${actaHabCurso(g)}</strong></div>
+    <div><span>Examen</span><strong>${actaHabEsc(ACTA_HAB_TIPOS[tipo])}</strong></div>
+    <div><span>Docente</span><strong>${actaHabEsc(docente)||'—'}</strong></div>
   </div>
-  <div style="text-align:center;margin-top:20px"><button onclick="window.print()" style="background:#166534;color:#fff;border:none;border-radius:8px;padding:10px 24px;font-size:14px;font-weight:700;cursor:pointer">🖨 Imprimir / Guardar PDF</button></div>
+  <table>
+    <thead><tr><th class="centro" style="width:38px">N°</th><th>APELLIDOS Y NOMBRES</th><th class="centro" style="width:90px">CÉDULA</th><th class="centro" style="width:230px">FIRMA DEL ALUMNO</th></tr></thead>
+    <tbody>${alumnos.map((a,i)=>`<tr><td class="num">${i+1}</td><td>${actaHabEsc(a.alumno_apellido)}, ${actaHabEsc(a.alumno_nombre)}</td><td class="centro">${actaHabEsc(a.alumno_ci)}</td><td class="firma"><i></i></td></tr>`).join('')}</tbody>
+  </table>
+  <div class="total">Total de alumnos habilitados: <strong>${alumnos.length}</strong></div>
+  <div class="firmas">
+    <div class="firma-box">Profesor<small>FIRMA Y ACLARACIÓN</small></div>
+    <div class="firma-box">Abg. Gustavo Armando Echeverría<small>DIRECTOR GENERAL</small></div>
+  </div>
+  <div class="boton"><button onclick="window.print()" style="padding:10px 26px;background:#0b3d2e;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:13px;font-weight:700">🖨 Imprimir / Guardar PDF</button></div>
   </body></html>`);
   w.document.close();
+  cm();
 }
 function renderHabsGA(datos){
   const HAB_LABELS={parcial_recuperatorio:'Parcial Recuperatorio',final_ord:'Final Ordinario',final_recuperatorio:'Final Recuperatorio',complementario:'Final Complementario',extraordinario:'Final Extraordinario ⚡'};

@@ -107,6 +107,44 @@ describe('cambio de curso dentro de la misma carrera (Cosmiatría 1.° B → 2.�
     expect(cuantas(al, 'CAMBIO_CURSO')).toBe(0);
   });
 
+  it('una planilla que solo tiene la marca de Ausente (sin notas) NO es una planilla vacía: se conserva', async () => {
+    const al = alumno('cosA_1b', ['cosA_1b']);
+    const [conAusente] = asigsDe('cosA_1b');
+    db.prepare('UPDATE notas SET ausente=1 WHERE alumno_id=? AND asignacion_id=?').run(al, conAusente);
+    expect((await editar(al, { curso_id: 'cosA_2u' })).status).toBe(200);
+    const quedan = db.prepare('SELECT n.asignacion_id a FROM notas n JOIN asignaciones x ON x.id=n.asignacion_id WHERE n.alumno_id=? AND x.curso_id=?').all(al, 'cosA_1b').map(r => r.a);
+    expect(quedan).toEqual([conAusente]);
+    expect(ultima(al, 'CAMBIO_CURSO').notas_vacias_quitadas).toBe(5);
+  });
+
+  it('la auditoría deja QUÉ planillas se quitaron (las materias), no solo cuántas', async () => {
+    const al = alumno('cosA_1b', ['cosA_1b']);
+    expect((await editar(al, { curso_id: 'cosA_2u' })).status).toBe(200);
+    const d = ultima(al, 'CAMBIO_CURSO');
+    expect(d.asignaciones_quitadas.slice().sort()).toEqual(asigsDe('cosA_1b').sort());
+  });
+
+  it('si el curso nuevo es de OTRA carrera la ficha queda inconsistente: no se borra nada y queda el rastro', async () => {
+    const al = alumno('cosA_1b', ['cosA_1b']);
+    const r = await editar(al, { curso_id: 'farm_1u' });   // la carrera sigue siendo Cosmiatría
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(planillas(al, 'cosA_1b')).toBe(6);
+    expect(ultima(al, 'CAMBIO_CURSO')).toMatchObject({ curso_anterior: 'cosA_1b', curso_nuevo: 'farm_1u', notas_vacias_quitadas: 0 });
+    expect(ultima(al, 'CAMBIO_CURSO').omitido).toMatch(/carrera/);
+  });
+
+  it('la importación de planilla de pagos que mueve a un alumno de curso también quita las planillas vacías del curso que deja', async () => {
+    const al = alumno('cosA_1b', ['cosA_1b']);
+    const r = await auth(request(app).post('/api/pagos/importar-planilla-confirmada')).send({
+      carrera_id: 'cosA', curso_id: 'cosA_2u', conceptos: [], filas: [{ alumno_id: al, nombreCompleto: 'Nom Ape', nombre: 'Nom', apellido: 'Ape', montos: [], reasignar: true }]
+    });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(db.prepare('SELECT curso_id FROM alumnos WHERE id=?').get(al).curso_id).toBe('cosA_2u');
+    expect(planillas(al, 'cosA_1b')).toBe(0);
+    expect(planillas(al, 'cosA_2u')).toBeGreaterThan(0);
+    expect(ultima(al, 'CAMBIO_CURSO')).toMatchObject({ curso_anterior: 'cosA_1b', curso_nuevo: 'cosA_2u', notas_vacias_quitadas: 6 });
+  });
+
   it('un cambio de CARRERA sigue como antes: quita las vacías de la carrera anterior, audita CAMBIO_CARRERA y no duplica con CAMBIO_CURSO', async () => {
     const al = alumno('cosA_1b', ['cosA_1b']);
     const r = await asignar(al, { carrera_id: 'farm', curso_id: 'farm_1u' });

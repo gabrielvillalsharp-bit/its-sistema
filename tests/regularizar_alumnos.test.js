@@ -96,6 +96,18 @@ describe('regularización de alumnos', () => {
     expect(JSON.parse(aud.detalle)).toMatchObject({ planillas_vacias_quitadas: vacias.length });
   });
 
+  it('una planilla de otra carrera que solo tiene la marca de Ausente se conserva', async () => {
+    const al = alumno({ carrera: 'instr', curso: 'instr_1u', matricula: codigo('instr') + '-2025-805', planillas: ['instr_1u', 'farm_1u'] });
+    const [conAusente] = asigsDe('farm_1u');
+    db.prepare('UPDATE notas SET ausente=1 WHERE alumno_id=? AND asignacion_id=?').run(al, conAusente);
+    const r = await aplicar();
+    expect(r.status).toBe(200);
+    expect(planillas(al, 'farm_1u')).toBe(1);
+    expect(filaDe(r.body.planillas_otra_carrera, al)).toMatchObject({ planillas_vacias: asigsDe('farm_1u').length - 1 });
+    const aud = db.prepare("SELECT detalle FROM auditoria WHERE registro_id=? AND accion='REGULARIZACION_PLANILLAS'").get(al);
+    expect(JSON.parse(aud.detalle).asignaciones_quitadas).not.toContain(conAusente);
+  });
+
   it('planillas vacías en OTRO CURSO DE LA MISMA carrera (alumna de 2.° con la ficha en 1.° B): se listan para decidir y NO se borran', async () => {
     const al = alumno({ carrera: 'cosA', curso: 'cosA_1b', matricula: codigo('cosA') + '-2025-804', planillas: ['cosA_1b', 'cosA_2u'] });
     const r = await aplicar();
