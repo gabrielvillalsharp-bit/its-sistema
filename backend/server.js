@@ -9399,7 +9399,11 @@ function habilitadosSinNotaLista() {
       LEFT JOIN docentes d ON a.docente_id=d.id
       LEFT JOIN usuarios ud ON d.usuario_id=ud.id
       LEFT JOIN notas n ON n.alumno_id=h.alumno_id AND n.asignacion_id=h.asignacion_id
-      LEFT JOIN examenes e ON e.asignacion_id=h.asignacion_id AND e.tipo=h.tipo_examen
+      -- una sola fila por habilitación. El Parcial Recuperatorio se habilita como 'parcial_recuperatorio'
+      -- pero su examen se guarda como 'Recuperatorio'
+      LEFT JOIN examenes e ON e.id=(SELECT x.id FROM examenes x WHERE x.asignacion_id=h.asignacion_id
+        AND (x.tipo=h.tipo_examen OR (h.tipo_examen='parcial_recuperatorio' AND x.tipo='Recuperatorio'))
+        ORDER BY x.fecha DESC LIMIT 1)
       WHERE h.habilitado=1 AND al.estado IN ('Activo','Inactivo')
       ORDER BY ca.nombre, cu.anio, m.nombre, al.apellido
     `).all();
@@ -12822,7 +12826,6 @@ app.get('/api/gestion-alumnos/inactivos', auth(ADM), (req, res) => {
         COALESCE(ca_cu.id,    ca_al.id)      AS carrera_id,
         cu.anio,
         cu.division,
-        cu.seccion,
         (SELECT COUNT(*) FROM pagos p WHERE p.alumno_id = al.id AND p.estado='Pagado')          AS total_pagos,
         (SELECT MAX(p.fecha_pago) FROM pagos p WHERE p.alumno_id = al.id AND p.estado='Pagado') AS ultimo_pago,
         (SELECT COUNT(*) FROM asistencia ast WHERE ast.alumno_id = al.id AND ast.estado = 'A') AS total_ausencias,

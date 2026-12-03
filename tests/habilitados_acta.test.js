@@ -65,3 +65,21 @@ describe('habilitados: vista del docente (solo lectura)', () => {
     expect(await comoDocente('d_otro')).toEqual([]);
   });
 });
+
+describe('Gestión de Alumnos: errores corregidos', () => {
+  const get = (ruta) => request(app).get(ruta).set('Authorization', 'Bearer ' + director);
+
+  it('la tarjeta Inactivos lista a los alumnos inactivos', async () => {
+    db.prepare("INSERT INTO alumnos (id,nombre,apellido,ci,estado,curso_id,carrera_id) VALUES ('t_in1','Nom','Inac','9900102','Inactivo','cosA_1a','cosA')").run();
+    const r = await get('/api/gestion-alumnos/inactivos');
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(JSON.stringify(r.body)).toContain('t_in1');
+  });
+
+  it('«Pagó — falta nota» trae la fecha del Parcial Recuperatorio, una sola fila por habilitación', async () => {
+    db.prepare("INSERT INTO examenes (id,asignacion_id,tipo,fecha,periodo_id) VALUES ('t_ex_fo2',?,'final_ord','2026-12-17',?)").run(asig.id, asig.periodo_id);
+    const mias = (await get('/api/admin/habilitados-sin-nota')).body.filter(f => f.alumno_id === 't_ac1');
+    expect(mias.find(f => f.tipo_examen === 'parcial_recuperatorio').fecha_examen).toBe('2026-11-05');
+    expect(mias.filter(f => f.tipo_examen === 'final_ord').map(f => f.fecha_examen)).toEqual(['2026-12-17']);
+  });
+});
