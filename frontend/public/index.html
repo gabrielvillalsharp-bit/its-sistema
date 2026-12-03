@@ -2192,8 +2192,10 @@ async function pgDash(el){
 // ── Página "Alumnos habilitados a rendir" (Docente) ──────────────────────────
 const _DOCHAB_TIPO_LBL={parcial_recuperatorio:'Parcial Recup.',final_ord:'Final Ord.',final_recuperatorio:'Final Recup.',complementario:'Complementario',extraordinario:'Extraordinario ⚡'};
 // Solo lectura: el docente elige una de sus materias y el examen, y ve quiénes están habilitados.
-async function pgHabilitacionesDocente(el){
-  const titulo='<div class="ph"><h3>🔓 Alumnos habilitados a rendir</h3></div>';
+// «previos»: filtros elegidos, para conservarlos al tocar Actualizar
+async function pgHabilitacionesDocente(el,previos){
+  W._docEl=el;
+  const titulo='<div class="ph"><h3>🔓 Alumnos habilitados a rendir</h3><button type="button" class="bp" id="docHab-actualizar" onclick="docHabActualizar()">🔄 Actualizar</button></div>';
   el.innerHTML=titulo+skeletonTable(3,5);
   try{
     const [habs,asigs]=await Promise.all([
@@ -2213,6 +2215,7 @@ async function pgHabilitacionesDocente(el){
     const sel=(id,rotulo,fn,flex)=>`<label style="font-size:12px;font-weight:700;flex:${flex};min-width:130px">${rotulo}<select id="${id}" onchange="${fn}()" style="${campo}"></select></label>`;
     el.innerHTML=titulo+`<div class="card card-p">
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        ${sel('docHab-car','Carrera','docHabFiltrarMaterias','1 1 100%')}
         ${sel('docHab-sem','Semestre','docHabFiltrarMaterias','2 1 170px')}
         ${sel('docHab-anio','Año','docHabFiltrarMaterias','1 1 130px')}
         ${sel('docHab-sec','Sección','docHabFiltrarMaterias','1 1 130px')}
@@ -2225,18 +2228,32 @@ async function pgHabilitacionesDocente(el){
     </div>`;
     const unicos=f=>[...new Set(lista.map(f).filter(x=>x!==''))];
     const llenar=(id,todos,ops)=>document.getElementById(id).innerHTML=`<option value="">${todos}</option>`+ops.map(([val,txt])=>`<option value="${actaHabEsc(val)}">${actaHabEsc(txt)}</option>`).join('');
+    llenar('docHab-car','Todas',unicos(m=>m.carrera||'').sort((a,b)=>a.localeCompare(b,'es')).map(c=>[c,c]));
     llenar('docHab-sem','Todos',unicos(m=>m.periodo||'').map(p=>[p,p]));
     llenar('docHab-anio','Todos',unicos(m=>String(m.anio||'')).sort().map(x=>[x,x+'° año']));
     llenar('docHab-sec','Todas',unicos(m=>m.division||'').sort().map(x=>[x,x==='U'?'Sección única':'Sección '+x]));
     docHabFiltrarMaterias();
+    if(previos){
+      const poner=id=>{const s=document.getElementById(id);if([...s.options].some(o=>o.value===previos[id]))s.value=previos[id];};
+      ['docHab-car','docHab-sem','docHab-anio','docHab-sec'].forEach(poner);
+      docHabFiltrarMaterias();
+      poner('docHab-mat'); docHabCambioMateria();
+      poner('docHab-tipo'); filtrarDocHabilitados();
+      toast('✅ Lista actualizada','ok');
+    }
   }catch(e){
     el.innerHTML=titulo+`<div class="alert-err">❌ ${actaHabEsc(e.message)}</div>`;
   }
 }
-// Semestre, año y sección acotan la lista de materias
+function docHabActualizar(){
+  const previos={};
+  ['car','sem','anio','sec','mat','tipo'].forEach(k=>{const e=document.getElementById('docHab-'+k);if(e)previos[e.id]=e.value;});
+  return pgHabilitacionesDocente(W._docEl,previos);
+}
+// Carrera, semestre, año y sección acotan la lista de materias
 function docHabFiltrarMaterias(){
-  const sem=v('docHab-sem'), anio=v('docHab-anio'), sec=v('docHab-sec'), antes=v('docHab-mat');
-  const ms=(W._docMats||[]).filter(m=>(!sem||m.periodo===sem)&&(!anio||String(m.anio)===anio)&&(!sec||m.division===sec));
+  const car=v('docHab-car'), sem=v('docHab-sem'), anio=v('docHab-anio'), sec=v('docHab-sec'), antes=v('docHab-mat');
+  const ms=(W._docMats||[]).filter(m=>(!car||m.carrera===car)&&(!sem||m.periodo===sem)&&(!anio||String(m.anio)===anio)&&(!sec||m.division===sec));
   const el=document.getElementById('docHab-mat');
   el.innerHTML=`<option value="-">${ms.length?'— Elegí tu materia —':'No tenés materias con esos filtros'}</option>`+ms.map(m=>
     `<option value="${actaHabEsc(m.id)}">${actaHabEsc(m.materia)}${m.carrera?' · '+actaHabEsc(m.carrera)+' · '+actaHabCurso(m):''}${!sem&&m.periodo?' · '+actaHabEsc(m.periodo):''}</option>`).join('');
