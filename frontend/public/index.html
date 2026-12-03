@@ -22441,7 +22441,8 @@ function mostrarToast(msg,tipo='info'){
 // ── INIT ──────────────────────────────────────────────────────────────────────
 if(tok){
   try{
-    const p=JSON.parse(atob(tok.split('.')[1]));
+    // el token viene en UTF-8: con atob solo, «María» se veía «MarÃa»
+    const p=DJ(tok.split('.')[1].replace(/-/g,'+').replace(/_/g,'/'));
     if(p.exp*1000>Date.now()){
       me=p;
       W._sedeActual=_sedeNombreCorto(me.sede||'pjc');
