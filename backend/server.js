@@ -112,6 +112,8 @@ app.use('/api', apiLimiter);
 app.use(express.static(path.join(__dirname, '..', 'frontend', 'public')));
 init();
 prepararPagos(db); // número de recibo, historial, anulación (ver pagos_recibos.js)
+try { db.prepare("ALTER TABLE usuarios ADD COLUMN clave_cambiada TEXT").run(); } catch {}
+const claveAlumno = require('./clave_alumno')(db, JWT_SECRET); // qué contraseña de alumno está vigente (ver clave_alumno.js)
 // La auditoría ya debe tener sus columnas extra antes de que prepararCodigos escriba en ella (en una base nueva fallaba)
 for (const c of ['ip','dispositivo','origen']) { try { db.prepare('ALTER TABLE auditoria ADD COLUMN '+c+' TEXT').run(); } catch {} }
 prepararCodigos(db); // matrícula automática, nº de constancia/acta/solicitud/beca/exoneración, código de docente y de materia (ver codigos.js)
@@ -3166,7 +3168,8 @@ app.post('/api/login', loginLimiter, (req, res) => {
   // Alumnos: aceptar tanto la CI completa como los últimos 3 dígitos.
   // Si el alumno ingresa cualquiera de las dos y el hash no coincide
   // (passwords viejos), se autentica igual y el hash se actualiza a CI completa.
-  if (!autenticado && u.rol === 'alumno' && u.ci) {
+  // Si la contraseña se cambió (clave_cambiada), vale solo la nueva: el atajo la pisaría.
+  if (!autenticado && u.rol === 'alumno' && u.ci && !u.clave_cambiada) {
     const ciLimpia = String(u.ci).replace(/[^0-9]/g, '');
     const ultimos3 = ciLimpia.slice(-3);
     if (password === ciLimpia || password === ultimos3) {
@@ -3239,6 +3242,7 @@ app.put('/api/usuarios/directores/:id/password', auth(['director']), (req, res) 
   const { password } = req.body;
   if (!password || password.length < 4) return res.status(400).json({ error: 'Contraseña muy corta' });
   db.prepare('UPDATE usuarios SET password_hash=? WHERE id=?').run(bcrypt.hashSync(password, 10), req.params.id);
+  claveAlumno.anotar(req.params.id, password);
   res.json({ ok: true });
 });
 app.delete('/api/usuarios/directores/:id', auth(['director']), (req, res) => {
@@ -3267,6 +3271,7 @@ app.put('/api/mi-perfil/password', auth(), (req, res) => {
   if (!bcrypt.compareSync(actual, u.password_hash)) return res.status(400).json({ error: 'Contraseña actual incorrecta' });
   if (!nueva || nueva.length < 4) return res.status(400).json({ error: 'La nueva contraseña es muy corta' });
   db.prepare('UPDATE usuarios SET password_hash=? WHERE id=?').run(bcrypt.hashSync(nueva, 10), req.user.id);
+  claveAlumno.anotar(req.user.id, nueva);
   res.json({ ok: true });
 });
 
@@ -4098,9 +4103,13 @@ app.post('/api/alumnos/crear-accesos', auth(ADM), (req, res) => {
         db.prepare('UPDATE alumnos SET usuario_id=? WHERE id=?').run(uid, al.id);
         creados++;
       } else {
-        // Actualizar contraseña al CI actual (por si cambió)
-        db.prepare('UPDATE usuarios SET email=?,password_hash=?,ci=? WHERE id=?')
-          .run(emailFinal, bcrypt.hashSync(ciRaw||'123456', 10), ciRaw, al.usuario_id);
+        // Actualizar contraseña al CI actual (por si cambió), salvo que la contraseña se haya cambiado a propósito
+        if (db.prepare('SELECT clave_cambiada FROM usuarios WHERE id=?').get(al.usuario_id)?.clave_cambiada) {
+          db.prepare('UPDATE usuarios SET email=?,ci=? WHERE id=?').run(emailFinal, ciRaw, al.usuario_id);
+        } else {
+          db.prepare('UPDATE usuarios SET email=?,password_hash=?,ci=? WHERE id=?')
+            .run(emailFinal, bcrypt.hashSync(ciRaw||'123456', 10), ciRaw, al.usuario_id);
+        }
         actualizados++;
       }
     } catch(e) { errores.push(al.nombre+': '+e.message); }
@@ -10303,7 +10312,7 @@ const waCola = new PQueue({ concurrency: 1, interval: WA_INTERVALO_MS, intervalC
 async function sendWhatsApp(phone, message, meta = {}) {
   const r = await waCola.add(() => _sendWhatsAppInterno(phone, message));
   waRegistrarEnvio({
-    telefono: r.numero || phone, mensaje: r._texto || message,
+    telefono: r.numero || phone, mensaje: meta.registro || r._texto || message, // meta.registro: copia sin datos sensibles
     estado: r.ok ? 'enviado' : (r.sinConfirmar ? 'sin_confirmar' : 'fallido'),
     detalle: r.ok ? null : r.error, motivo: meta.motivo, por: meta.por, canal: r._canal
   });
@@ -10376,10 +10385,12 @@ async function enviarBienvenidaQR(telefono, nombre, email, ci) {
   if (!telefono) return;
   const APP_URL = process.env.APP_URL || 'https://its-sistema-production.up.railway.app/';
   const tpl = getWASistemaTpl('bienvenida_qr');
+  // El teléfono puede venir de un formulario público: una contraseña cambiada nunca sale por acá
+  const clave = claveAlumno.paraMensaje(db.prepare('SELECT id FROM usuarios WHERE email=?').get(email||'')?.id, ci, false);
   const msg = tpl
     .replace(/\{nombre\}/g, nombre||'')
     .replace(/\{email\}/g, email||'')
-    .replace(/\{ci\}/g, ci||'(tu número de cédula)')
+    .replace(/\{ci\}/g, () => clave.texto)
     .replace(/\{url\}/g, APP_URL);
   try {
     const { ok } = await sendWhatsApp(telefono, msg);
@@ -11450,15 +11461,13 @@ app.post('/api/whatsapp/enviar', auth(ADM), async (req, res) => {
 
 // ── WHATSAPP GESTIÓN: reenviar usuario y contraseña a un alumno ──────────────
 // Reutiliza la plantilla "bienvenida_qr" (editable por el director) para que un
-// alumno reciba de nuevo su usuario (email) y contraseña (CI) por WhatsApp con un
-// solo click, sin tener que ir a buscar los datos manualmente en la ficha. La
-// contraseña que se informa (CI completo) siempre es válida para iniciar sesión,
-// ya que /api/login acepta el CI completo o sus últimos 3 dígitos como atajo
-// permanente para alumnos, sin importar si después cambiaron la contraseña.
+// alumno reciba de nuevo su usuario (email) y contraseña por WhatsApp con un
+// solo click, sin tener que ir a buscar los datos manualmente en la ficha. Se
+// informa la contraseña vigente: el CI, o la nueva si se cambió (clave_alumno.js).
 app.post('/api/whatsapp/enviar-credenciales/:alumno_id', auth(ADM), async (req, res) => {
   try {
     const al = db.prepare(`
-      SELECT a.nombre, a.apellido, a.ci, a.telefono, u.email
+      SELECT a.nombre, a.apellido, a.ci, a.telefono, a.usuario_id, u.email
       FROM alumnos a LEFT JOIN usuarios u ON a.usuario_id=u.id
       WHERE a.id=?`).get(req.params.alumno_id);
     if (!al) return res.status(404).json({ error: 'Alumno no encontrado' });
@@ -11466,16 +11475,18 @@ app.post('/api/whatsapp/enviar-credenciales/:alumno_id', auth(ADM), async (req, 
     if (!al.email) return res.status(400).json({ error: 'El alumno no tiene un usuario del sistema vinculado' });
     const APP_URL = process.env.APP_URL || 'https://its-sistema-production.up.railway.app/';
     const nombreCompleto = `${al.nombre||''} ${al.apellido||''}`.trim();
-    const msg = getWASistemaTpl('bienvenida_qr')
+    const clave = claveAlumno.paraMensaje(al.usuario_id, al.ci, true);
+    const armar = c => getWASistemaTpl('bienvenida_qr')
       .replace(/\{nombre\}/g, nombreCompleto)
       .replace(/\{email\}/g, al.email||'')
-      .replace(/\{ci\}/g, al.ci||'(tu número de cédula)')
+      .replace(/\{ci\}/g, () => c)
       .replace(/\{url\}/g, APP_URL);
-    const waRes = await sendWhatsApp(al.telefono, msg, { motivo: 'credenciales_reenviadas', por: req.user.id });
+    const msgRegistro = armar(clave.paraRegistro);
+    const waRes = await sendWhatsApp(al.telefono, armar(clave.texto), { motivo: 'credenciales_reenviadas', por: req.user.id, registro: msgRegistro });
     const id = 'wam_'+Date.now()+'_'+Math.random().toString(36).slice(2,5);
     db.prepare(`INSERT INTO wa_mensajes (id,tipo,destinatario_tipo,destinatario_id,destinatario_nombre,destinatario_telefono,mensaje,estado,enviado_por)
       VALUES (?,?,?,?,?,?,?,?,?)`)
-      .run(id,'individual','alumno',req.params.alumno_id,nombreCompleto,al.telefono,msg,waRes.ok?'enviado':'fallido',req.user.id);
+      .run(id,'individual','alumno',req.params.alumno_id,nombreCompleto,al.telefono,msgRegistro,waRes.ok?'enviado':'fallido',req.user.id);
     audit(req.user.id,'WA_ENVIAR_CREDENCIALES','alumnos',req.params.alumno_id,{ telefono: al.telefono, ok: waRes.ok });
     if (!waRes.ok) return res.status(500).json({ error: waRes.error || 'No se pudo enviar. Verificá la conexión WhatsApp.' });
     res.json({ ok: true, id });
@@ -13886,15 +13897,19 @@ app.post('/pub/alumno/reenviar-credenciales', credLimiterIp, async (req, res) =>
     guardarTelSiFalta();
     const APP_URL = process.env.APP_URL || 'https://its-sistema-production.up.railway.app/';
     const nombreCompleto = `${al.nombre || al.u_nombre || ''} ${al.apellido || al.u_apellido || ''}`.replace(/\s+/g, ' ').trim();
-    const msg = getWASistemaTpl('credenciales_reenvio')
+    // Este pedido es público: una contraseña cambiada solo sale al teléfono que ya estaba en la ficha (no a uno cargado por acá)
+    const telDeConfianza = !!telFicha && !db.prepare("SELECT 1 FROM auditoria WHERE accion='TELEFONO_AUTOSERVICIO' AND registro_id=?").get(al.id);
+    const clave = claveAlumno.paraMensaje(al.usuario_id, ciNorm, telDeConfianza);
+    const armar = c => getWASistemaTpl('credenciales_reenvio')
       .replace(/\{nombre\}/g, nombreCompleto)
       .replace(/\{email\}/g, al.u_email)
-      .replace(/\{ci\}/g, ciNorm)
+      .replace(/\{ci\}/g, () => c)
       .replace(/\{url\}/g, APP_URL);
-    const waRes = await sendWhatsApp(telUsar, msg, { motivo: 'credenciales_reenviadas', por: 'Autoservicio QR (alumno)' });
+    const msgRegistro = armar(clave.paraRegistro);
+    const waRes = await sendWhatsApp(telUsar, armar(clave.texto), { motivo: 'credenciales_reenviadas', por: 'Autoservicio QR (alumno)', registro: msgRegistro });
     const wid = 'wam_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
     db.prepare(`INSERT INTO wa_mensajes (id,tipo,destinatario_tipo,destinatario_id,destinatario_nombre,destinatario_telefono,mensaje,estado,enviado_por) VALUES (?,?,?,?,?,?,?,?,?)`)
-      .run(wid, 'individual', 'alumno', al.id, nombreCompleto, telUsar, msg, waRes.ok ? 'enviado' : 'fallido', 'sistema_auto');
+      .run(wid, 'individual', 'alumno', al.id, nombreCompleto, telUsar, msgRegistro, waRes.ok ? 'enviado' : 'fallido', 'sistema_auto');
     audit('sistema_publico', 'CREDENCIALES_AUTOSERVICIO', 'alumnos', al.id, { ok: !!waRes.ok, sinConfirmar: !!waRes.sinConfirmar, telefono: telUsar });
     if (!waRes.ok && !waRes.sinConfirmar) {
       _credPorCi.set(ciNorm, previos.slice(0, -1)); // un envío fallido no cuenta para el tope
@@ -14709,6 +14724,7 @@ app.post('/pub/olvide-password/verificar', (req, res) => {
     const ultimos3 = ciNorm.slice(-3);
     const hash = require('bcryptjs').hashSync(ciNorm, 10);
     db.prepare('UPDATE usuarios SET password_hash=? WHERE id=?').run(hash, alumno.usuario_real_id);
+    claveAlumno.olvidar(alumno.usuario_real_id);
     audit(alumno.usuario_real_id, 'RESET_PASSWORD_AUTOSERVICIO', 'usuarios', alumno.usuario_real_id, {});
     res.json({ ok: true, ultimos3 });
   } catch(e) { res.status(500).json({ error: e.message }); }

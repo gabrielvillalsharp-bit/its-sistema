@@ -47,6 +47,7 @@ This is an academic management system ("ITS — Instituto Técnico Superior") fo
 | `backend/whatsapp.js` | Baileys (legacy, not used in production — Evolution API replaced it) |
 | `backend/cloud-backup.js` | Pushes the DB to a private GitHub repo on startup |
 | `backend/excel.js` | Excel export and import with `exceljs` (replaced the `xlsx` library) |
+| `backend/clave_alumno.js` | Which student password is current: encrypted copy of changed passwords so WhatsApp can resend them (key derived from `JWT_SECRET`) |
 | `backend/fechas.js` | Date/time helpers in Paraguay time (`America/Asuncion`) with `dayjs` |
 | `backend/pdf.js` | Server-side PDFs with `pdfkit` (loaded lazily; pinned to 0.15.2 for Node 18) |
 | `backend/pagos_recibos.js` | Unique payment register: sequential receipt numbers (R-000123), payments are voided instead of deleted, before/after audit |
@@ -136,6 +137,8 @@ Cron jobs send exam reminders (daily 8:00, every hour on weekdays), a watchdog r
 
 ### Student login
 Alumnos can log in with their CI as username and either their full CI or the last 3 digits as password. The hash is auto-upgraded to full CI on first successful login with 3-digit shortcut.
+
+Once a student's password is changed (by the director or by the student), `usuarios.clave_cambiada` is set: the CI shortcut stops working and WhatsApp credential messages send the new password. Any new code that sets `password_hash` for a student must call `claveAlumno.anotar()` or `claveAlumno.olvidar()` (`backend/clave_alumno.js`).
 
 ---
 
