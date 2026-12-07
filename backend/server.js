@@ -12290,20 +12290,20 @@ app.get('/api/alumnos/:id/deuda', auth(), (req, res) => {
       const alCheck = db.prepare('SELECT id FROM alumnos WHERE usuario_id=?').get(req.user.id);
       if (!alCheck || alCheck.id !== req.params.id) return res.status(403).json({ error: 'Sin acceso' });
     }
-    const cuotasPagosAll = db.prepare("SELECT id,concepto,monto,fecha_pago,mora_monto FROM pagos WHERE alumno_id=? AND estado='Pagado' ORDER BY fecha_pago ASC").all(req.params.id)
-      .filter(p => /^Cuota \d+$/.test(p.concepto || ''));
-    let deudaBruta = 0;
-    const detalle = cuotasPagosAll.map(p => {
-      const cuotaNum = parseInt((p.concepto || '').match(/\d+/)?.[0] || '0');
-      const base = cuotaBaseAlumno(al, cuotaNum);
-      const esperado = base + Number(p.mora_monto || 0);
-      const pagado = Number(p.monto || 0);
-      const diferencia = Math.max(0, esperado - pagado);
-      deudaBruta += diferencia;
-      return { concepto: p.concepto, base, esperado, pagado, diferencia, fecha: p.fecha_pago };
-    });
+    // Una fila por cuota con algún pago: si se pagó en dos partes, se suman (igual que en el resto del sistema).
+    const detalle = calcCuotasEstado(al).filter(c => c.totalPagado > 0)
+      .map(c => ({ n: c.n, concepto: c.concepto, base: c.base, esperado: c.esperado, pagado: c.totalPagado, diferencia: c.diferencia, fecha: c.fecha }));
+    const deudaBruta = detalle.reduce((s, d) => s + d.diferencia, 0);
     const exoneraciones = db.prepare("SELECT * FROM deuda_exoneraciones WHERE alumno_id=? ORDER BY fecha DESC").all(req.params.id);
     const totalExonerado = exoneraciones.reduce((s, e) => s + Number(e.monto || 0), 0);
+    // Lo exonerado se aplica a las cuotas con saldo, de la más antigua a la más nueva: así el alumno ve cuál quedó
+    // cubierta. Una cuota con pendiente 0 cuenta como pagada.
+    let resto = totalExonerado;
+    for (const d of detalle) {
+      d.exonerado = Math.min(resto, d.diferencia);
+      resto -= d.exonerado;
+      d.pendiente = d.diferencia - d.exonerado;
+    }
     const deudaNeta = Math.max(0, deudaBruta - totalExonerado);
     res.json({ deudaBruta, totalExonerado, deudaNeta, detalle, exoneraciones });
   } catch(e) { res.status(500).json({ error: e.message }); }
@@ -13676,13 +13676,12 @@ try {
 
 // ── MIGRACIÓN: borrar «Introducción a la Enfermería» (ENF-117, 2.º semestre) — pedido del director (2026-12-07) ──
 // Una sola vez. Antes de tocar nada: copia de la base en backups/ (nombre que la rotación no borra). Después, en una
-// sola transacción: al pago anulado de examen cargado por error (R-005104) se le quita solo el vínculo con la
-// asignación (el pago queda como registro anulado) y se borra la materia con la misma cascada de la app.
-// Si queda algún pago vigente o alguna nota con puntaje, NO borra nada y lo deja en el log.
+// sola transacción: a los pagos de examen cargados sobre esta materia se les quita solo el vínculo con la asignación
+// (monto, recibo y estado no cambian, y queda anotado en su historial) y se borra la materia con la cascada de la app.
+// Si alguna nota tiene puntaje, NO borra nada y lo deja en el log.
 try {
   const MIG = 'mig_borrar_intro_enfermeria_20261207';
   const MAT = 'm_enf_s2_intro';
-  const PAGO = 'pg_1796653370041_3';
   if (!db.prepare("SELECT 1 FROM configuracion WHERE clave=?").get(MIG)) {
     const asigs = db.prepare('SELECT id FROM asignaciones WHERE materia_id=?').all(MAT).map(a => a.id);
     const materia = db.prepare('SELECT id FROM materias WHERE id=?').get(MAT);
@@ -13691,18 +13690,28 @@ try {
     } else {
       const ph = asigs.map(() => '?').join(',');
       const cuenta = (sql) => asigs.length ? db.prepare(sql.replace('__IN__', `(${ph})`)).get(...asigs).n : 0;
-      const pagosVigentes = cuenta(`SELECT COUNT(*) n FROM pagos WHERE asignacion_id IN __IN__ AND COALESCE(estado,'') <> 'Anulado'`);
       const cols = ['tp1','tp2','tp3','tp4','tp5','parcial','parcial_recuperatorio','final_ord','final_recuperatorio','complementario','extraordinario','puntaje_total'];
       const conNota = cuenta(`SELECT COUNT(*) n FROM notas WHERE asignacion_id IN __IN__ AND (${cols.map(c => `CAST(COALESCE(${c},0) AS REAL) <> 0`).join(' OR ')})`);
-      if (pagosVigentes > 0 || conNota > 0) {
-        console.warn(`[Migración] Introducción a la Enfermería: NO se borra (pagos vigentes: ${pagosVigentes}, notas con puntaje: ${conNota})`);
+      if (conNota > 0) {
+        console.warn(`[Migración] Introducción a la Enfermería: NO se borra (notas con puntaje: ${conNota})`);
       } else {
         const fecha = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const copia = path.join(BACKUP_DIR, `ITS_pre_borrado_intro_enf_${fecha}.db`);
+        fs.mkdirSync(BACKUP_DIR, { recursive: true });
         db.pragma('wal_checkpoint(TRUNCATE)');
         fs.copyFileSync(DB_PATH, copia);
         db.transaction(() => {
-          db.prepare("UPDATE pagos SET asignacion_id=NULL WHERE id=? AND estado='Anulado'").run(PAGO);
+          const pagos = asigs.length ? db.prepare(`SELECT id, nro_recibo, asignacion_id, estado FROM pagos WHERE asignacion_id IN (${ph})`).all(...asigs) : [];
+          for (const p of pagos) {
+            db.prepare('UPDATE pagos SET asignacion_id=NULL WHERE id=?').run(p.id);
+            registrarHistorial(db, { pago_id: p.id, nro_recibo: p.nro_recibo, usuario_id: null, accion: 'editado', campo: 'asignacion_id', antes: p.asignacion_id, despues: null, motivo: 'Materia Introducción a la Enfermería eliminada (no corresponde al plan)' });
+            console.log(`[Migración] Pago ${p.nro_recibo || p.id} (${p.estado}) queda sin materia`);
+          }
+          // Otras tablas que apuntan a la materia o a la asignación y que la cascada no limpia (si quedara una fila, no se podría borrar)
+          for (const id of asigs) {
+            for (const t of ['reemplazos', 'solicitudes_alumno', 'informes_asistencia', 'extraordinarios_pendientes']) db.prepare(`DELETE FROM ${t} WHERE asignacion_id=?`).run(id);
+          }
+          for (const t of ['actividades', 'repositorio']) db.prepare(`DELETE FROM ${t} WHERE materia_id=?`).run(MAT);
           asigs.forEach(id => eliminarAsignacionCascada(id));
           db.prepare('DELETE FROM materias WHERE id=?').run(MAT);
           db.prepare("INSERT OR IGNORE INTO configuracion (clave,valor,descripcion) VALUES (?,'1','Migración: materia Introducción a la Enfermería borrada')").run(MIG);
