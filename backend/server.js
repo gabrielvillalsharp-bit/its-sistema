@@ -13674,6 +13674,45 @@ try {
   }
 } catch (e) { console.warn('[Migración] Inscripción 2027:', e.message); }
 
+// ── MIGRACIÓN: borrar «Introducción a la Enfermería» (ENF-117, 2.º semestre) — pedido del director (2026-12-07) ──
+// Una sola vez. Antes de tocar nada: copia de la base en backups/ (nombre que la rotación no borra). Después, en una
+// sola transacción: al pago anulado de examen cargado por error (R-005104) se le quita solo el vínculo con la
+// asignación (el pago queda como registro anulado) y se borra la materia con la misma cascada de la app.
+// Si queda algún pago vigente o alguna nota con puntaje, NO borra nada y lo deja en el log.
+try {
+  const MIG = 'mig_borrar_intro_enfermeria_20261207';
+  const MAT = 'm_enf_s2_intro';
+  const PAGO = 'pg_1796653370041_3';
+  if (!db.prepare("SELECT 1 FROM configuracion WHERE clave=?").get(MIG)) {
+    const asigs = db.prepare('SELECT id FROM asignaciones WHERE materia_id=?').all(MAT).map(a => a.id);
+    const materia = db.prepare('SELECT id FROM materias WHERE id=?').get(MAT);
+    if (!materia && asigs.length === 0) {
+      db.prepare("INSERT OR IGNORE INTO configuracion (clave,valor,descripcion) VALUES (?,'1','Migración: materia Introducción a la Enfermería ya no existe')").run(MIG);
+    } else {
+      const ph = asigs.map(() => '?').join(',');
+      const cuenta = (sql) => asigs.length ? db.prepare(sql.replace('__IN__', `(${ph})`)).get(...asigs).n : 0;
+      const pagosVigentes = cuenta(`SELECT COUNT(*) n FROM pagos WHERE asignacion_id IN __IN__ AND COALESCE(estado,'') <> 'Anulado'`);
+      const cols = ['tp1','tp2','tp3','tp4','tp5','parcial','parcial_recuperatorio','final_ord','final_recuperatorio','complementario','extraordinario','puntaje_total'];
+      const conNota = cuenta(`SELECT COUNT(*) n FROM notas WHERE asignacion_id IN __IN__ AND (${cols.map(c => `CAST(COALESCE(${c},0) AS REAL) <> 0`).join(' OR ')})`);
+      if (pagosVigentes > 0 || conNota > 0) {
+        console.warn(`[Migración] Introducción a la Enfermería: NO se borra (pagos vigentes: ${pagosVigentes}, notas con puntaje: ${conNota})`);
+      } else {
+        const fecha = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const copia = path.join(BACKUP_DIR, `ITS_pre_borrado_intro_enf_${fecha}.db`);
+        db.pragma('wal_checkpoint(TRUNCATE)');
+        fs.copyFileSync(DB_PATH, copia);
+        db.transaction(() => {
+          db.prepare("UPDATE pagos SET asignacion_id=NULL WHERE id=? AND estado='Anulado'").run(PAGO);
+          asigs.forEach(id => eliminarAsignacionCascada(id));
+          db.prepare('DELETE FROM materias WHERE id=?').run(MAT);
+          db.prepare("INSERT OR IGNORE INTO configuracion (clave,valor,descripcion) VALUES (?,'1','Migración: materia Introducción a la Enfermería borrada')").run(MIG);
+        })();
+        console.log(`[Migración] Introducción a la Enfermería borrada ✓ (copia previa: ${copia})`);
+      }
+    }
+  }
+} catch (e) { console.warn('[Migración] Introducción a la Enfermería:', e.message); }
+
 // ── REGISTRO PÚBLICO VÍA QR ──────────────────────────────────────────────────
 const pubLimiter = rateLimit({ windowMs: 60*1000, max: 80 });
 app.use('/pub', pubLimiter);
