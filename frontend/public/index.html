@@ -17102,7 +17102,8 @@ async function selAlumnoPago(alId){
         <!-- Estado financiero unificado -->
         ${(()=>{
           // ── Sección deuda ──
-          const hayDeuda=rDeuda&&rDeuda.deudaBruta>0;
+          // Con exoneraciones cargadas la sección se muestra igual, para poder revisarlas o eliminarlas
+          const hayDeuda=rDeuda&&(rDeuda.deudaBruta>0||rDeuda.exoneraciones?.length>0);
           const deudaFila=(()=>{
             if(!hayDeuda)return `
               <div style="padding:10px 16px;display:flex;align-items:center;gap:6px;border-bottom:1px solid #e2e8f0">
@@ -17133,8 +17134,8 @@ async function selAlumnoPago(alId){
               <div style="border-bottom:1px solid #e2e8f0">
                 <div style="padding:10px 16px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;background:#fff8f1">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <span style="font-size:13px">⚠️</span>
-                    <span style="font-size:12px;font-weight:700;color:#9a3412">Deuda acumulada</span>
+                    <span style="font-size:13px">${deudaNeta>0?'⚠️':'✅'}</span>
+                    <span style="font-size:12px;font-weight:700;color:#9a3412">${deudaNeta>0?'Deuda acumulada':'Sin deuda acumulada'}</span>
                     <span style="font-size:14px;font-weight:900;color:#dc2626">Gs. ${Number(deudaNeta).toLocaleString()}</span>
                     ${totalExonerado>0?`<span style="font-size:10px;color:#16a34a;font-weight:600">− Gs. ${Number(totalExonerado).toLocaleString()} exonerado</span>`:''}
                   </div>
@@ -17144,7 +17145,7 @@ async function selAlumnoPago(alId){
                   </div>
                 </div>
                 <div id="fd-${alId}" style="display:none;padding:0 16px 12px;background:#fffbf5">
-                  <table style="width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;margin-bottom:10px;font-size:11px;border:1px solid #fed7aa">
+                  <table style="${filasDetalle?'':'display:none;'}width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;margin-bottom:10px;font-size:11px;border:1px solid #fed7aa">
                     <thead><tr style="background:#fff7ed;border-bottom:1px solid #fed7aa">
                       <th style="padding:5px 10px;text-align:left;color:#78350f;font-weight:700">Mes</th>
                       <th style="padding:5px 10px;text-align:right;color:#78350f;font-weight:700">Esperado</th>
@@ -19249,7 +19250,7 @@ async function pgMiEstadoCuenta(el){
         </div>`;
       }
       const base = typeof n==='number'?cuotaBaseParaAlumno(al,n):0;
-      const esperado = base + (pago.mora_monto||0);
+      const esperado = base + (pago.mora_exonerada?0:(pago.mora_monto||0));
       const pagado = det ? det.pagado : Number(pago.monto);
       const exonerado = det ? det.exonerado : 0;
       const pendiente = det ? det.pendiente : (typeof n==='number'?Math.max(0,esperado-pago.monto):0);

@@ -753,6 +753,9 @@ try {
     fecha TEXT NOT NULL DEFAULT (datetime('now','localtime'))
   )`);
 } catch {}
+// Desde cuándo la mora perdonada al cobrar ya no cuenta como deuda (se anota una sola vez, al publicarse el cambio).
+// Las exoneraciones anteriores se cargaron viendo esas moras como deuda: ver GET /api/alumnos/:id/deuda.
+try { db.prepare("INSERT OR IGNORE INTO configuracion (clave,valor,descripcion) VALUES ('mora_perdonada_desde',datetime('now','localtime'),'Desde cuándo la mora perdonada al cobrar no cuenta como deuda')").run(); } catch {}
 
 try {
   db.exec(`CREATE TABLE IF NOT EXISTS compromisos_pago (
@@ -12275,7 +12278,7 @@ function cuotaBaseAlumno(al, cuotaNum) {
 
 // Estado de las 10 cuotas del alumno (pagadas, pendientes, deuda)
 function calcCuotasEstado(al) {
-  const pagos = db.prepare("SELECT concepto,monto,mora_monto,fecha_pago FROM pagos WHERE alumno_id=? AND estado='Pagado' ORDER BY fecha_pago ASC").all(al.id);
+  const pagos = db.prepare("SELECT concepto,monto,mora_monto,mora_exonerada,fecha_pago FROM pagos WHERE alumno_id=? AND estado='Pagado' ORDER BY fecha_pago ASC").all(al.id);
   const cuotas = [];
   for (let n = 1; n <= 10; n++) {
     const base = cuotaBaseAlumno(al, n);
@@ -12284,10 +12287,13 @@ function calcCuotasEstado(al) {
     const pagoCuota = pagos.filter(p => p.concepto === concepto);
     const totalPagado = pagoCuota.reduce((s, p) => s + Number(p.monto || 0), 0);
     const mora = pagoCuota.reduce((s, p) => s + Number(p.mora_monto || 0), 0);
-    const esperado = base + mora;
+    // Mora perdonada al cobrar («Mora exonerada» en la pantalla de pago): no se le exige
+    const moraPerdonada = pagoCuota.some(p => p.mora_exonerada) ? mora : 0;
+    const esperado = base + mora - moraPerdonada;
     const diferencia = Math.max(0, esperado - totalPagado);
+    const diferenciaConMora = Math.max(0, base + mora - totalPagado);
     const pagada = totalPagado >= base;
-    cuotas.push({ n, concepto, mes, base, mora, esperado, totalPagado, diferencia, pagada, fecha: pagoCuota[0]?.fecha_pago || null });
+    cuotas.push({ n, concepto, mes, base, mora, moraPerdonada, esperado, totalPagado, diferencia, diferenciaConMora, pagada, fecha: pagoCuota[0]?.fecha_pago || null });
   }
   return cuotas;
 }
@@ -12301,21 +12307,35 @@ app.get('/api/alumnos/:id/deuda', auth(), (req, res) => {
       const alCheck = db.prepare('SELECT id FROM alumnos WHERE usuario_id=?').get(req.user.id);
       if (!alCheck || alCheck.id !== req.params.id) return res.status(403).json({ error: 'Sin acceso' });
     }
-    // Una fila por cuota con algún pago: si se pagó en dos partes, se suman (igual que en el resto del sistema).
-    const detalle = calcCuotasEstado(al).filter(c => c.totalPagado > 0)
-      .map(c => ({ n: c.n, concepto: c.concepto, base: c.base, esperado: c.esperado, pagado: c.totalPagado, diferencia: c.diferencia, fecha: c.fecha }));
-    const deudaBruta = detalle.reduce((s, d) => s + d.diferencia, 0);
     const exoneraciones = db.prepare("SELECT * FROM deuda_exoneraciones WHERE alumno_id=? ORDER BY fecha DESC").all(req.params.id);
-    const totalExonerado = exoneraciones.reduce((s, e) => s + Number(e.monto || 0), 0);
+    const sumar = (lista, campo) => lista.reduce((s, x) => s + Number(x[campo] || 0), 0);
+    const totalExonerado = sumar(exoneraciones, 'monto');
     // Lo exonerado se aplica a las cuotas con saldo, de la más antigua a la más nueva: así el alumno ve cuál quedó
     // cubierta. Una cuota con pendiente 0 cuenta como pagada.
-    let resto = totalExonerado;
+    // Las exoneraciones anteriores a respetar la mora perdonada se cargaron viendo esa mora como deuda: la siguen
+    // cubriendo (si no, quedarían como saldo a favor y taparían faltantes futuros).
+    const desde = db.prepare("SELECT valor FROM configuracion WHERE clave='mora_perdonada_desde'").get()?.valor || '';
+    let viejas = sumar(exoneraciones.filter(e => String(e.fecha) < desde), 'monto');
+    const nuevas = totalExonerado - viejas;
+    // Una fila por cuota con algún pago: si se pagó en dos partes, se suman (igual que en el resto del sistema).
+    const detalle = calcCuotasEstado(al).filter(c => c.totalPagado > 0).map(c => {
+      const contaba = String(c.fecha).slice(0, 10) <= desde.slice(0, 10) ? c.diferenciaConMora : c.diferencia;
+      const exonerado = Math.min(viejas, contaba);
+      viejas -= exonerado;
+      return { n: c.n, concepto: c.concepto, base: c.base, esperado: c.esperado, pagado: c.totalPagado, fecha: c.fecha, exonerado, pendiente: Math.min(contaba - exonerado, c.diferencia) };
+    });
+    // Las nuevas (y lo que sobre de las anteriores) solo cubren lo que de verdad se debe
+    let resto = viejas + nuevas;
     for (const d of detalle) {
-      d.exonerado = Math.min(resto, d.diferencia);
-      resto -= d.exonerado;
-      d.pendiente = d.diferencia - d.exonerado;
+      const cubre = Math.min(resto, d.pendiente);
+      resto -= cubre;
+      d.exonerado += cubre;
+      d.pendiente -= cubre;
+      d.diferencia = d.exonerado + d.pendiente;
+      d.esperado = Math.max(d.esperado, d.pagado + d.diferencia);
     }
-    const deudaNeta = Math.max(0, deudaBruta - totalExonerado);
+    const deudaBruta = sumar(detalle, 'diferencia');
+    const deudaNeta = sumar(detalle, 'pendiente');
     res.json({ deudaBruta, totalExonerado, deudaNeta, detalle, exoneraciones });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
