@@ -4790,7 +4790,7 @@ app.get('/api/notas/asignacion/:asig_id', auth(), (req, res) => {
     FROM alumnos al
     LEFT JOIN usuarios u ON al.usuario_id=u.id
     LEFT JOIN notas n ON n.alumno_id=al.id AND n.asignacion_id=?
-    WHERE al.estado IN ('Activo','Inactivo')  -- los Inactivos (mora) siguen en la lista del docente para que pueda cargarles puntaje
+    WHERE al.estado='Activo'  -- Inactivos y Retirados no salen en la planilla (sus notas se conservan y vuelven al reactivarlos)
       AND (
         al.curso_id=?
         OR (? IS NOT NULL AND al.carrera_id=? AND al.curso_id IS NULL)
@@ -9532,7 +9532,7 @@ app.get('/api/docente/habilitados', auth(['docente']), (req, res) => {
       LEFT JOIN cursos al_cu ON al.curso_id=al_cu.id
       LEFT JOIN carreras al_ca ON al_cu.carrera_id=al_ca.id
       LEFT JOIN carreras al_carr ON al.carrera_id=al_carr.id
-      WHERE h.habilitado=1 AND (
+      WHERE h.habilitado=1 AND al.estado='Activo' AND (
         asig.docente_id=?
         OR (
           h.asignacion_id IS NULL

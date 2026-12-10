@@ -121,13 +121,22 @@ describe('API', () => {
       nuevoAlumno('t_activo', 'Activo'); nuevoAlumno('t_inactivo', 'Inactivo', '0981000111'); nuevoAlumno('t_retirado', 'Retirado');
       nuevoAlumno('t_inactivo_sin_tel', 'Inactivo');
     });
-    it('la planilla del docente incluye Activos e Inactivos (marcados), no Retirados', async () => {
+    it('la planilla del docente solo muestra Activos, no Inactivos ni Retirados', async () => {
       const r = await auth(request(app).get('/api/notas/asignacion/' + asig.id));
       expect(r.status, JSON.stringify(r.body)).toBe(200);
       const por = Object.fromEntries(r.body.alumnos.map(a => [a.id, a.estado_alumno]));
       expect(por.t_activo).toBe('Activo');
-      expect(por.t_inactivo).toBe('Inactivo');
+      expect(por.t_inactivo).toBeUndefined();
       expect(por.t_retirado).toBeUndefined();
+    });
+    it('"Habilitados a rendir" del docente no lista inactivos', async () => {
+      for (const al of ['t_activo', 't_inactivo']) db.prepare("INSERT INTO habilitaciones_examen (id,alumno_id,asignacion_id,tipo_examen,habilitado) VALUES (?,?,?,'final_ord',1)").run('t_hd_' + al, al, asig.id);
+      const tok = jwt.sign({ id: docUsuario, nombre: 'Doc', apellido: 'X', rol: 'docente', email: 'doc@its', docenteId: asig.docente_id, alumnoId: null, sede: 'pjc' }, 'secreto-de-pruebas', { expiresIn: '1h' });
+      const r = await request(app).get('/api/docente/habilitados').set('Authorization', 'Bearer ' + tok);
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      const ids = r.body.map(h => h.alumno_id);
+      expect(ids).toContain('t_activo');
+      expect(ids).not.toContain('t_inactivo');
     });
     it('al cargarle puntaje a un inactivo con teléfono se registra el aviso; sin teléfono no', async () => {
       const tokDoc = jwt.sign({ id: docUsuario, nombre: 'Doc', apellido: 'X', rol: 'docente', email: 'doc@its', docenteId: asig.docente_id, alumnoId: null, sede: 'pjc' }, 'secreto-de-pruebas', { expiresIn: '1h' });
