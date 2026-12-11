@@ -558,7 +558,7 @@ async function enviarWA(numero, msg, tipo) {
     const r = await fetch(`${EVO_URL.replace(/\/+$/,'')}/message/sendText/${EVO_INST}`, {
       method: 'POST',
       headers: { 'apikey': EVO_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ number: numNorm, textMessage: { text: msg } }),
+      body: JSON.stringify({ number: numNorm, text: msg }),
       signal: AbortSignal.timeout(8000)
     });
     const respTxt = await r.text();
@@ -10279,9 +10279,8 @@ async function _sendWhatsAppInterno(phone, message) {
   const url = `${baseUrl}/message/sendText/${EVO_INSTANCE}`;
   console.log(`[WA] Enviando a ${numero} (${enviados+1}/${WA_LIMITE_DIARIO} hoy)`);
   const payloads = [
-    { number: numero, textMessage: { text: mensajeVariado } },
-    { number: numero, text: mensajeVariado },
-    { number: numero, options: { delay: 1200, presence: 'composing' }, textMessage: { text: mensajeVariado } },
+    { number: numero, text: mensajeVariado },                  // Evolution v2
+    { number: numero, textMessage: { text: mensajeVariado } }, // Evolution v1 (por si se vuelve atrás)
   ];
   let lastErr = '';
   for (const body of payloads) {
@@ -10336,8 +10335,8 @@ async function _enviarImagenWhatsApp(phone, png, caption, nombreArchivo) {
   const headers = { 'Content-Type': 'application/json', 'apikey': EVO_KEY };
   const media = png.toString('base64');
   const payloads = [
-    { number: numero, mediaMessage: { mediatype: 'image', fileName: nombreArchivo, caption: textoPie, media } },
-    { number: numero, mediatype: 'image', mimetype: 'image/png', fileName: nombreArchivo, caption: textoPie, media },
+    { number: numero, mediatype: 'image', mimetype: 'image/png', fileName: nombreArchivo, caption: textoPie, media }, // v2
+    { number: numero, mediaMessage: { mediatype: 'image', fileName: nombreArchivo, caption: textoPie, media } },       // v1
   ];
   let lastErr = '';
   console.log(`[WA] Enviando imagen a ${numero} (${enviados + 1}/${WA_LIMITE_DIARIO} hoy)`);
@@ -10683,7 +10682,7 @@ cron.schedule('*/15 * * * *', async () => {
           true
         );
       }
-    } else if (_waWatchdogDownSince) {
+    } else if (state === 'open' && _waWatchdogDownSince) {
       // Se recuperó sola tras haber estado caída
       const minCaido = Math.round((Date.now() - _waWatchdogDownSince) / 60000);
       _avisarDirectorWA('✅ WhatsApp reconectado', `La conexión de WhatsApp se restableció automáticamente (estuvo caída ~${minCaido} min).`, false);
@@ -10992,7 +10991,7 @@ app.get('/api/whatsapp/webhook-diagnostico', auth(ADM), async (req, res) => {
 
   // 2. Reconfigurar webhook (si se pasa ?reconfigurar=1)
   if (req.query.reconfigurar === '1') {
-    const body = { url: webhookUrl, webhook_by_events: false, webhook_base64: true, events: ['MESSAGES_UPSERT','MESSAGES_UPDATE','MESSAGES_DELETE','SEND_MESSAGE','CONNECTION_UPDATE','CONTACTS_UPSERT'] };
+    const body = { webhook: { enabled: true, url: webhookUrl, byEvents: false, base64: true, events: ['MESSAGES_UPSERT','CONTACTS_UPSERT'] } };
     // Intentar con POST primero, luego PUT si falla
     for (const method of ['POST','PUT']) {
       try {
@@ -11208,7 +11207,7 @@ app.post('/api/whatsapp/bot-send-test', auth(ADM), async (req, res) => {
     const r = await fetch(`${EVO_URL.replace(/\/+$/,'')}/message/sendText/${EVO_INST}`, {
       method: 'POST',
       headers: { 'apikey': EVO_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ number: numNormalizado, textMessage: { text: mensaje } }),
+      body: JSON.stringify({ number: numNormalizado, text: mensaje }),
       signal: AbortSignal.timeout(8000)
     });
     const txt = await r.text();
@@ -11264,7 +11263,7 @@ app.post('/api/whatsapp/test-envio', auth(ADM), async (req, res) => {
     const resp = await fetch(`${EVO_URL}/message/sendText/${EVO_INSTANCE}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'apikey': EVO_KEY },
-      body: JSON.stringify({ number: numero, textMessage: { text: '✅ Prueba de conexión ITS' } }),
+      body: JSON.stringify({ number: numero, text: '✅ Prueba de conexión ITS' }),
     });
     const data = await resp.json().catch(()=>({}));
     res.json({ ...info, http_status: resp.status, ok: resp.ok, response: data });
@@ -14841,7 +14840,7 @@ if (process.env.ITS_TEST) { module.exports = { app, db }; } else app.listen(PORT
         await fetch(`${EVO_URL.replace(/\/+$/,'')}/webhook/set/${EVO_INSTANCE}`, {
           method: 'POST',
           headers: { 'apikey': EVO_KEY, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ webhook: { enabled: true, url: waWebhookUrl(APP_URL), events: ['MESSAGES_UPSERT', 'CONTACTS_UPSERT'] } })
+          body: JSON.stringify({ webhook: { enabled: true, url: waWebhookUrl(APP_URL), byEvents: false, base64: true, events: ['MESSAGES_UPSERT', 'CONTACTS_UPSERT'] } })
         });
         console.log('[BOT] ✅ Webhook Evolution configurado →', APP_URL+'/webhook/whatsapp (con clave)');
         const confirmada = await waConfirmarClaveEnEvolution(EVO_URL, EVO_KEY, EVO_INSTANCE);
