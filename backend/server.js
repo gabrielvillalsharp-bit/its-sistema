@@ -10991,7 +10991,7 @@ app.get('/api/whatsapp/webhook-diagnostico', auth(ADM), async (req, res) => {
 
   // 2. Reconfigurar webhook (si se pasa ?reconfigurar=1)
   if (req.query.reconfigurar === '1') {
-    const body = { webhook: { enabled: true, url: webhookUrl, byEvents: false, base64: true, events: ['MESSAGES_UPSERT','CONTACTS_UPSERT'] } };
+    const body = { webhook: { enabled: true, url: webhookUrl, byEvents: false, base64: false, events: ['MESSAGES_UPSERT','CONTACTS_UPSERT'] } };
     // Intentar con POST primero, luego PUT si falla
     for (const method of ['POST','PUT']) {
       try {
@@ -14840,7 +14840,7 @@ if (process.env.ITS_TEST) { module.exports = { app, db }; } else app.listen(PORT
         await fetch(`${EVO_URL.replace(/\/+$/,'')}/webhook/set/${EVO_INSTANCE}`, {
           method: 'POST',
           headers: { 'apikey': EVO_KEY, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ webhook: { enabled: true, url: waWebhookUrl(APP_URL), byEvents: false, base64: true, events: ['MESSAGES_UPSERT', 'CONTACTS_UPSERT'] } })
+          body: JSON.stringify({ webhook: { enabled: true, url: waWebhookUrl(APP_URL), byEvents: false, base64: false, events: ['MESSAGES_UPSERT', 'CONTACTS_UPSERT'] } })
         });
         console.log('[BOT] ✅ Webhook Evolution configurado →', APP_URL+'/webhook/whatsapp (con clave)');
         const confirmada = await waConfirmarClaveEnEvolution(EVO_URL, EVO_KEY, EVO_INSTANCE);

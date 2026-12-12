@@ -43,10 +43,10 @@ describe('WhatsApp con Evolution v2', () => {
     expect(envios.some(p => p.body.textMessage)).toBe(false);
   });
 
-  it('el webhook se configura dentro de { webhook } y con las imágenes en base64', async () => {
+  it('el webhook se configura dentro de { webhook } sin imágenes en base64 (pesan y el webhook las rechazaba)', async () => {
     await auth(request(app).get('/api/whatsapp/webhook-diagnostico?reconfigurar=1'));
     const set = pedidos.find(p => p.url.includes('/webhook/set/its-notifs'));
-    expect(set.body.webhook).toMatchObject({ enabled: true, base64: true, byEvents: false });
+    expect(set.body.webhook).toMatchObject({ enabled: true, base64: false, byEvents: false });
     expect(set.body.webhook.url).toContain('/webhook/whatsapp');
   });
 
